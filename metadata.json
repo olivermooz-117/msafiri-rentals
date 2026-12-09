@@ -1,0 +1,6 @@
+{
+  "name": "Msafiri — Kenya Car Hire Marketplace",
+  "description": "Peer-to-peer and agency car hire marketplace across Nairobi, Mombasa, and Kisumu with NTSA KYC, Safaricom M-Pesa Express escrow, and digital handover checklists.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
