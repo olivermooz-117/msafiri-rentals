@@ -1,8 +1,5 @@
 import 'dotenv/config';
 import express from 'express';
-import fs from 'node:fs';
-import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import { getRelocationFee, loadDb, saveDb } from './server/store.ts';
 import type {
   Booking,
@@ -554,25 +551,9 @@ async function startServer(): Promise<void> {
     res.json(db.settings);
   });
 
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      const indexFile = path.join(distPath, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build output not found.');
-      }
-    });
-  }
+  app.get('/health', (_req, res) => {
+    res.status(200).json({ status: 'ok' });
+  });
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Msafiri server running on http://0.0.0.0:${PORT}`);
