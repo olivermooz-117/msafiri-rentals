@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { CheckCircle2, XCircle, Radio, Save } from 'lucide-react';
 import type {
   Booking,
@@ -10,22 +10,23 @@ import type {
 import { formatKes } from '../utils/format';
 
 interface AdminViewProps {
-  kycSubmissions: KycSubmission[];
-  bookings: Booking[];
-  vehicles: Vehicle[];
-  telemetryEvents: GpsTelemetryEvent[];
+  kycSubmissions?: KycSubmission[];
+  bookings?: Booking[];
+  vehicles?: Vehicle[];
+  telemetryEvents?: GpsTelemetryEvent[];
   settings: PlatformSettings;
   onRefresh: () => Promise<void>;
 }
 
 export function AdminView({
-  kycSubmissions,
-  bookings,
-  vehicles,
-  telemetryEvents,
+  kycSubmissions = [],
+  bookings = [],
+  vehicles = [],
+  telemetryEvents = [],
   settings,
   onRefresh,
 }: AdminViewProps) {
+  const [adminKycs, setAdminKycs] = useState<KycSubmission[]>(kycSubmissions);
   const [commissionPct, setCommissionPct] = useState(settings.commissionPct);
   const [nboMbaFee, setNboMbaFee] = useState(settings.nairobiMombasaRelocationKes);
   const [nboKisFee, setNboKisFee] = useState(settings.nairobiKisumuRelocationKes);
@@ -37,14 +38,30 @@ export function AdminView({
   const [savingSettings, setSavingSettings] = useState(false);
   const [pingingGps, setPingingGps] = useState(false);
 
-  async function handleKycDecision(id: string, status: 'Verified' | 'Rejected') {
+  useEffect(() => {
+    setAdminKycs(kycSubmissions);
+  }, [kycSubmissions]);
+
+  useEffect(() => {
+    // Admin-only: fetch all KYC submissions for review (server decrypts sensitive fields).
+    void (async () => {
+      try {
+        const res = await fetch('/api/kyc', { credentials: 'include' });
+        if (res.ok) setAdminKycs(await res.json());
+      } catch {
+        // ignore; table remains empty
+      }
+    })();
+  }, []);
+
+  async function handleKycDecision(id: string, status: 'verified' | 'rejected') {
     await fetch(`/api/kyc/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         status,
         notes:
-          status === 'Verified'
+          status === 'verified'
             ? 'Approved by Super Admin after NTSA / Passport check.'
             : 'Rejected: Document expired or illegible.',
       }),
@@ -139,7 +156,7 @@ export function AdminView({
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E5E7EB]">
-              {kycSubmissions.map((item) => (
+              {adminKycs.map((item) => (
                 <tr key={item.id} className="hover:bg-[#F9FAFB]/60">
                   <td className="py-3.5 px-4">
                     <p className="font-medium text-[#111827]">{item.fullName}</p>
@@ -158,9 +175,9 @@ export function AdminView({
                   <td className="py-3.5 px-4 text-xs font-medium">
                     <span
                       className={
-                        item.status === 'Verified'
+                        item.status === 'verified'
                           ? 'text-[#047857]'
-                          : item.status === 'Rejected'
+                          : item.status === 'rejected'
                             ? 'text-[#DC2626]'
                             : 'text-[#D97706]'
                       }
@@ -172,7 +189,7 @@ export function AdminView({
                     <div className="inline-flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => handleKycDecision(item.id, 'Verified')}
+                        onClick={() => handleKycDecision(item.id, 'verified')}
                         className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#047857] border border-[#A7F3D0] bg-[#ECFDF5] rounded-md hover:bg-[#D1FAE5] transition-colors whitespace-nowrap shrink-0"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -180,7 +197,7 @@ export function AdminView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleKycDecision(item.id, 'Rejected')}
+                        onClick={() => handleKycDecision(item.id, 'rejected')}
                         className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#DC2626] border border-[#FECACA] bg-[#FEF2F2] rounded-md hover:bg-[#FEE2E2] transition-colors whitespace-nowrap shrink-0"
                       >
                         <XCircle className="w-3.5 h-3.5" />
@@ -309,7 +326,7 @@ export function AdminView({
           </div>
 
           <div className="divide-y divide-[#E5E7EB] border border-[#E5E7EB] rounded-lg max-h-40 overflow-y-auto text-xs">
-            {telemetryEvents.slice(0, 5).map((ev) => (
+            {telemetryEvents.slice(0, 5).map((ev: GpsTelemetryEvent) => (
               <div key={ev.id} className="flex items-center justify-between px-3 py-2">
                 <span className="font-mono-tabular text-[#111827]">
                   {ev.plateNumber} · {ev.city} · {ev.speedKmh} km/h

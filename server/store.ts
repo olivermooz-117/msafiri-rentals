@@ -1,7 +1,14 @@
-import fs from 'node:fs';
-import path from 'node:path';
+import { compare, hash } from 'bcryptjs';
+import { encryptField, decryptField } from './crypto.ts';
+import {
+  query,
+  queryOne,
+  connectClient,
+  withTransaction,
+  getPool,
+} from './db.ts';
 import type {
-  BootstrapPayload,
+  AuditLog,
   Booking,
   City,
   GpsTelemetryEvent,
@@ -9,494 +16,667 @@ import type {
   KycSubmission,
   MpesaTransaction,
   PlatformSettings,
+  User,
+  UserRole,
   Vehicle,
 } from '../src/types/marketplace.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'msafiri-db.json');
+const CITIES: City[] = ['Nairobi', 'Mombasa', 'Kisumu'];
 
-const SEED_HUBS: HubOption[] = [
-  { id: 'hub-nbo-jkia', city: 'Nairobi', name: 'JKIA Terminal 1A', code: 'NBO-JKIA', type: 'Airport', deliveryFeeKes: 1500 },
-  { id: 'hub-nbo-wilson', city: 'Nairobi', name: 'Wilson Airport', code: 'NBO-WIL', type: 'Airport', deliveryFeeKes: 1000 },
-  { id: 'hub-nbo-sgr', city: 'Nairobi', name: 'Nairobi SGR Terminus (Syokimau)', code: 'NBO-SGR', type: 'SGR Terminus', deliveryFeeKes: 1200 },
-  { id: 'hub-nbo-westlands', city: 'Nairobi', name: 'Westlands Sarit Hub', code: 'NBO-WST', type: 'City Hub', deliveryFeeKes: 0 },
-  { id: 'hub-mba-moi', city: 'Mombasa', name: 'Moi International Airport', code: 'MBA-MIA', type: 'Airport', deliveryFeeKes: 1200 },
-  { id: 'hub-mba-sgr', city: 'Mombasa', name: 'Mombasa SGR Terminus (Miritini)', code: 'MBA-SGR', type: 'SGR Terminus', deliveryFeeKes: 1500 },
-  { id: 'hub-mba-nyali', city: 'Mombasa', name: 'Nyali City Mall Hub', code: 'MBA-NYL', type: 'City Hub', deliveryFeeKes: 0 },
-  { id: 'hub-kis-airport', city: 'Kisumu', name: 'Kisumu International Airport', code: 'KIS-AIR', type: 'Airport', deliveryFeeKes: 1000 },
-  { id: 'hub-kis-milimani', city: 'Kisumu', name: 'Milimani Acacia Hub', code: 'KIS-MIL', type: 'City Hub', deliveryFeeKes: 0 },
-];
-
-const SEED_VEHICLES: Vehicle[] = [
-  {
-    id: 'veh-nbo-prado',
-    make: 'Toyota',
-    model: 'Land Cruiser Prado TXL',
-    year: 2023,
-    plateNumber: 'KDM 450T',
-    city: 'Nairobi',
-    hub: 'JKIA Terminal 1A',
-    category: '4x4 Safari',
-    supportedModes: ['Self-Drive', 'Chauffeur-Driven', 'Airport Transfer'],
-    dailyRateKes: 16500,
-    weeklyDiscountPct: 12,
-    chauffeurDailyKes: 3500,
-    securityDepositKes: 30000,
-    minAge: 25,
-    minLicenseYears: 3,
-    seats: 7,
-    transmission: 'Automatic',
-    fuelType: 'Diesel',
-    imageUrl: '/src/assets/images/car_land_cruiser_safari_1796819601459.jpg',
-    hostId: 'host-savanna',
-    hostName: 'Savanna Executive Fleet',
-    ntsaInspectionExpiry: '2027-08-15',
-    insuranceType: 'Comprehensive',
-    logbookVerified: true,
-    rating: 4.9,
-    tripsCount: 42,
-    blockedDates: ['2026-12-18', '2026-12-19', '2026-12-20'],
-    gpsTrackerId: 'TRK-KE-8841',
-    lastTelemetry: {
-      lat: -1.3192,
-      lng: 36.9278,
-      speedKmh: 0,
-      geofenceStatus: 'Inside Corridor',
-      updatedAt: '2026-12-09T09:15:00Z',
-    },
-  },
-  {
-    id: 'veh-nbo-demio',
-    make: 'Mazda',
-    model: 'Demio SkyActiv',
-    year: 2020,
-    plateNumber: 'KDJ 218M',
-    city: 'Nairobi',
-    hub: 'Westlands Sarit Hub',
-    category: 'Economy',
-    supportedModes: ['Self-Drive', 'Airport Transfer'],
-    dailyRateKes: 3800,
-    weeklyDiscountPct: 10,
-    chauffeurDailyKes: 2500,
-    securityDepositKes: 10000,
-    minAge: 23,
-    minLicenseYears: 2,
-    seats: 5,
-    transmission: 'Automatic',
-    fuelType: 'Petrol',
-    imageUrl: '/src/assets/images/car_mazda_demio_1796819600521.jpg',
-    hostId: 'host-kilimani',
-    hostName: 'Kilimani Mobility Partners',
-    ntsaInspectionExpiry: '2027-05-20',
-    insuranceType: 'Comprehensive',
-    logbookVerified: true,
-    rating: 4.8,
-    tripsCount: 89,
-    blockedDates: ['2026-12-14', '2026-12-15'],
-    gpsTrackerId: 'TRK-KE-3019',
-    lastTelemetry: {
-      lat: -1.2614,
-      lng: 36.8019,
-      speedKmh: 34,
-      geofenceStatus: 'Inside Corridor',
-      updatedAt: '2026-12-09T09:20:00Z',
-    },
-  },
-  {
-    id: 'veh-nbo-axio',
-    make: 'Toyota',
-    model: 'Corolla Axio Hybrid',
-    year: 2021,
-    plateNumber: 'KDL 792K',
-    city: 'Nairobi',
-    hub: 'Nairobi SGR Terminus (Syokimau)',
-    category: 'Economy',
-    supportedModes: ['Self-Drive', 'Chauffeur-Driven', 'Airport Transfer'],
-    dailyRateKes: 4500,
-    weeklyDiscountPct: 10,
-    chauffeurDailyKes: 2500,
-    securityDepositKes: 12000,
-    minAge: 23,
-    minLicenseYears: 2,
-    seats: 5,
-    transmission: 'Automatic',
-    fuelType: 'Hybrid',
-    imageUrl: '/src/assets/images/car_toyota_axio_1796819601141.jpg',
-    hostId: 'host-kilimani',
-    hostName: 'Kilimani Mobility Partners',
-    ntsaInspectionExpiry: '2027-06-30',
-    insuranceType: 'PSV-Compliant',
-    logbookVerified: true,
-    rating: 4.7,
-    tripsCount: 64,
-    blockedDates: [],
-    gpsTrackerId: 'TRK-KE-4120',
-    lastTelemetry: {
-      lat: -1.3575,
-      lng: 36.9061,
-      speedKmh: 0,
-      geofenceStatus: 'Inside Corridor',
-      updatedAt: '2026-12-09T09:10:00Z',
-    },
-  },
-  {
-    id: 'veh-mba-rav4',
-    make: 'Toyota',
-    model: 'RAV4 Adventure AWD',
-    year: 2022,
-    plateNumber: 'KDK 614C',
-    city: 'Mombasa',
-    hub: 'Moi International Airport',
-    category: 'Mid-Size SUV',
-    supportedModes: ['Self-Drive', 'Chauffeur-Driven', 'Airport Transfer'],
-    dailyRateKes: 9500,
-    weeklyDiscountPct: 12,
-    chauffeurDailyKes: 3000,
-    securityDepositKes: 20000,
-    minAge: 24,
-    minLicenseYears: 2,
-    seats: 5,
-    transmission: 'Automatic',
-    fuelType: 'Petrol',
-    imageUrl: '/src/assets/images/car_toyota_rav4_1796819601101.jpg',
-    hostId: 'host-pwani',
-    hostName: 'Pwani Coast Rentals',
-    ntsaInspectionExpiry: '2027-09-12',
-    insuranceType: 'Comprehensive',
-    logbookVerified: true,
-    rating: 4.9,
-    tripsCount: 51,
-    blockedDates: ['2026-12-24', '2026-12-25', '2026-12-26'],
-    gpsTrackerId: 'TRK-KE-5521',
-    lastTelemetry: {
-      lat: -4.0348,
-      lng: 39.5942,
-      speedKmh: 48,
-      geofenceStatus: 'Inside Corridor',
-      updatedAt: '2026-12-09T09:22:00Z',
-    },
-  },
-  {
-    id: 'veh-mba-hiace',
-    make: 'Toyota',
-    model: 'Hiace Executive Tour Van',
-    year: 2022,
-    plateNumber: 'KDL 309P',
-    city: 'Mombasa',
-    hub: 'Mombasa SGR Terminus (Miritini)',
-    category: 'Van & Minibus',
-    supportedModes: ['Chauffeur-Driven', 'Airport Transfer'],
-    dailyRateKes: 13500,
-    weeklyDiscountPct: 15,
-    chauffeurDailyKes: 3000,
-    securityDepositKes: 25000,
-    minAge: 25,
-    minLicenseYears: 3,
-    seats: 12,
-    transmission: 'Manual',
-    fuelType: 'Diesel',
-    imageUrl: '/src/assets/images/car_toyota_hiace_van_1796819601488.jpg',
-    hostId: 'host-pwani',
-    hostName: 'Pwani Coast Rentals',
-    ntsaInspectionExpiry: '2027-04-18',
-    insuranceType: 'PSV-Compliant',
-    logbookVerified: true,
-    rating: 4.8,
-    tripsCount: 37,
-    blockedDates: [],
-    gpsTrackerId: 'TRK-KE-6674',
-    lastTelemetry: {
-      lat: -4.0012,
-      lng: 39.5665,
-      speedKmh: 0,
-      geofenceStatus: 'Inside Corridor',
-      updatedAt: '2026-12-09T08:55:00Z',
-    },
-  },
-  {
-    id: 'veh-kis-prado',
-    make: 'Toyota',
-    model: 'Land Cruiser Prado V6',
-    year: 2022,
-    plateNumber: 'KDL 904Z',
-    city: 'Kisumu',
-    hub: 'Kisumu International Airport',
-    category: '4x4 Safari',
-    supportedModes: ['Self-Drive', 'Chauffeur-Driven', 'Airport Transfer'],
-    dailyRateKes: 15000,
-    weeklyDiscountPct: 10,
-    chauffeurDailyKes: 3200,
-    securityDepositKes: 25000,
-    minAge: 25,
-    minLicenseYears: 3,
-    seats: 7,
-    transmission: 'Automatic',
-    fuelType: 'Diesel',
-    imageUrl: '/src/assets/images/hero_kenya_suv_1796819601419.jpg',
-    hostId: 'host-lakeside',
-    hostName: 'Nyanza Lakeside Fleet',
-    ntsaInspectionExpiry: '2027-07-09',
-    insuranceType: 'Comprehensive',
-    logbookVerified: true,
-    rating: 4.9,
-    tripsCount: 28,
-    blockedDates: [],
-    gpsTrackerId: 'TRK-KE-7102',
-    lastTelemetry: {
-      lat: -0.0861,
-      lng: 34.7289,
-      speedKmh: 22,
-      geofenceStatus: 'Inside Corridor',
-      updatedAt: '2026-12-09T09:18:00Z',
-    },
-  },
-];
-
-const SEED_KYC: KycSubmission[] = [
-  {
-    id: 'kyc-101',
-    userType: 'Kenyan Resident',
-    fullName: 'Wanjiku Kamau',
-    phone: '254712345678',
-    email: 'wanjiku.kamau@example.co.ke',
-    idOrPassportNumber: '32984120',
-    licenseNumber: 'NTSA-DL-994182',
-    licenseIssueDate: '2019-06-14',
-    yearsExperience: 7,
-    age: 30,
-    kraPin: 'A009182734K',
-    status: 'Verified',
-    submittedAt: '2026-12-07T10:20:00Z',
-    notes: 'NTSA DL and National ID cross-verified.',
-  },
-  {
-    id: 'kyc-102',
-    userType: 'International Tourist',
-    fullName: 'Daniel Mercer',
-    phone: '254790221144',
-    email: 'd.mercer@example.org',
-    idOrPassportNumber: 'UK548920112',
-    licenseNumber: 'UK-DVLA-88210',
-    licenseIssueDate: '2017-03-10',
-    yearsExperience: 9,
-    age: 34,
-    idpNumber: 'IDP-2026-7721',
-    status: 'Pending Review',
-    submittedAt: '2026-12-09T07:45:00Z',
-    notes: 'Awaiting passport bio-data page & IDP verification.',
-  },
-];
-
-const SEED_BOOKINGS: Booking[] = [
-  {
-    id: 'bkg-8401',
-    agreementCode: 'MSF-2026-8401',
-    vehicleId: 'veh-nbo-demio',
-    vehicleTitle: 'Mazda Demio SkyActiv (2020)',
-    plateNumber: 'KDJ 218M',
-    renterName: 'Wanjiku Kamau',
-    renterPhone: '254712345678',
-    kycId: 'kyc-101',
-    city: 'Nairobi',
-    dropoffCity: 'Nairobi',
-    pickupHub: 'Westlands Sarit Hub',
-    dropoffHub: 'JKIA Terminal 1A',
-    isOneWay: false,
-    relocationFeeKes: 0,
-    hireMode: 'Self-Drive',
-    startDate: '2026-12-10',
-    endDate: '2026-12-13',
-    days: 3,
-    baseSubtotalKes: 11400,
-    chauffeurFeeKes: 0,
-    depositKes: 10000,
-    platformCommissionKes: 1710,
-    totalChargedKes: 21400,
-    depositStatus: 'Held in Escrow',
-    status: 'Active Trip',
-    createdAt: '2026-12-08T14:30:00Z',
-    preInspection: {
-      id: 'insp-pre-8401',
-      bookingId: 'bkg-8401',
-      stage: 'Pre-Trip',
-      odometerKm: 64210,
-      fuelLevelPct: 100,
-      spareWheelOk: true,
-      tireTreadOk: true,
-      photosChecked: {
-        front: true,
-        rear: true,
-        leftSide: true,
-        rightSide: true,
-        interior: true,
-        dashboard: true,
-      },
-      damageNotes: 'Clean bodywork. Minor scuff on rear bumper documented.',
-      renterSignature: 'Wanjiku Kamau',
-      hostSignature: 'Kilimani Mobility (B. Ochieng)',
-      signedAt: '2026-12-10T08:15:00Z',
-    },
-  },
-  {
-    id: 'bkg-8402',
-    agreementCode: 'MSF-2026-8402',
-    vehicleId: 'veh-mba-rav4',
-    vehicleTitle: 'Toyota RAV4 Adventure AWD (2022)',
-    plateNumber: 'KDK 614C',
-    renterName: 'Brian Kiprop',
-    renterPhone: '254722883311',
-    city: 'Mombasa',
-    dropoffCity: 'Mombasa',
-    pickupHub: 'Moi International Airport',
-    dropoffHub: 'Nyali City Mall Hub',
-    isOneWay: false,
-    relocationFeeKes: 0,
-    hireMode: 'Chauffeur-Driven',
-    startDate: '2026-12-15',
-    endDate: '2026-12-18',
-    days: 3,
-    baseSubtotalKes: 28500,
-    chauffeurFeeKes: 9000,
-    depositKes: 20000,
-    platformCommissionKes: 4275,
-    totalChargedKes: 57500,
-    depositStatus: 'Held in Escrow',
-    status: 'Confirmed',
-    createdAt: '2026-12-09T06:12:00Z',
-  },
-];
-
-const SEED_TRANSACTIONS: MpesaTransaction[] = [
-  {
-    id: 'tx-9001',
-    bookingId: 'bkg-8401',
-    phone: '254712345678',
-    amountKes: 11400,
-    channel: 'M-Pesa Express',
-    txType: 'Booking Payment',
-    checkoutRequestId: 'ws_CO_0812202614301198',
-    mpesaReceiptNumber: 'UL94K2P81M',
-    status: 'Settled',
-    createdAt: '2026-12-08T14:31:00Z',
-  },
-  {
-    id: 'tx-9002',
-    bookingId: 'bkg-8401',
-    phone: '254712345678',
-    amountKes: 10000,
-    channel: 'M-Pesa Express',
-    txType: 'Security Deposit Escrow',
-    checkoutRequestId: 'ws_CO_0812202614304521',
-    mpesaReceiptNumber: 'UL94K2P99Q',
-    status: 'Escrow Held',
-    createdAt: '2026-12-08T14:31:30Z',
-  },
-  {
-    id: 'tx-9003',
-    bookingId: 'bkg-8402',
-    phone: '254722883311',
-    amountKes: 57500,
-    channel: 'M-Pesa Express',
-    txType: 'Booking Payment',
-    checkoutRequestId: 'ws_CO_0912202606121044',
-    mpesaReceiptNumber: 'UL95M8R10D',
-    status: 'Settled',
-    createdAt: '2026-12-09T06:13:00Z',
-  },
-];
-
-const SEED_TELEMETRY: GpsTelemetryEvent[] = [
-  {
-    id: 'tel-1',
-    vehicleId: 'veh-nbo-demio',
-    plateNumber: 'KDJ 218M',
-    city: 'Nairobi',
-    lat: -1.2614,
-    lng: 36.8019,
-    speedKmh: 34,
-    geofenceStatus: 'Inside Corridor',
-    timestamp: '2026-12-09T09:20:00Z',
-  },
-  {
-    id: 'tel-2',
-    vehicleId: 'veh-mba-rav4',
-    plateNumber: 'KDK 614C',
-    city: 'Mombasa',
-    lat: -4.0348,
-    lng: 39.5942,
-    speedKmh: 48,
-    geofenceStatus: 'Inside Corridor',
-    timestamp: '2026-12-09T09:22:00Z',
-  },
-  {
-    id: 'tel-3',
-    vehicleId: 'veh-kis-prado',
-    plateNumber: 'KDL 904Z',
-    city: 'Kisumu',
-    lat: -0.0861,
-    lng: 34.7289,
-    speedKmh: 22,
-    geofenceStatus: 'Inside Corridor',
-    timestamp: '2026-12-09T09:18:00Z',
-  },
-];
-
-const SEED_SETTINGS: PlatformSettings = {
-  commissionPct: 15,
-  nairobiMombasaRelocationKes: 18000,
-  nairobiKisumuRelocationKes: 14500,
-  mombasaKisumuRelocationKes: 24000,
-  minSelfDriveAgeEconomy: 23,
-  minSelfDriveAge4x4: 25,
-  minLicenseYears: 2,
-};
-
-function createInitialDb(): BootstrapPayload {
+function rowToUser(row: any): User {
   return {
-    hubs: SEED_HUBS,
-    vehicles: SEED_VEHICLES,
-    bookings: SEED_BOOKINGS,
-    kycSubmissions: SEED_KYC,
-    transactions: SEED_TRANSACTIONS,
-    telemetryEvents: SEED_TELEMETRY,
-    settings: SEED_SETTINGS,
+    id: row.id,
+    role: row.role,
+    fullName: row.full_name,
+    phone: row.phone,
+    email: row.email,
+    passwordHash: row.password_hash,
+    emailVerified: row.email_verified,
+    createdAt: row.created_at,
   };
 }
 
-export function loadDb(): BootstrapPayload {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(DB_PATH)) {
-    const initial = createInitialDb();
-    fs.writeFileSync(DB_PATH, JSON.stringify(initial, null, 2), 'utf8');
-    return initial;
-  }
-  try {
-    const raw = fs.readFileSync(DB_PATH, 'utf8');
-    return JSON.parse(raw) as BootstrapPayload;
-  } catch {
-    const fallback = createInitialDb();
-    fs.writeFileSync(DB_PATH, JSON.stringify(fallback, null, 2), 'utf8');
-    return fallback;
-  }
+function rowToKyc(row: any): KycSubmission {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    userType: row.user_type,
+    fullName: row.full_name,
+    phone: row.phone,
+    email: row.email,
+    idOrPassportNumber: row.id_or_passport_number,
+    licenseNumber: row.license_number,
+    licenseIssueDate: String(row.license_issue_date),
+    yearsExperience: row.years_experience,
+    age: row.age,
+    kraPin: row.kra_pin,
+    idpNumber: row.idp_number,
+    status: row.status,
+    submittedAt: row.submitted_at,
+    notes: row.notes,
+  };
 }
 
-export function saveDb(db: BootstrapPayload): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf8');
+function rowToHub(row: any): HubOption {
+  return {
+    id: row.id,
+    city: row.city,
+    name: row.name,
+    code: row.code,
+    type: row.hub_type,
+    deliveryFeeKes: row.delivery_fee_kes,
+  };
 }
 
-export function getRelocationFee(
-  pickupCity: City,
-  dropoffCity: City,
-  settings: PlatformSettings
-): number {
-  if (pickupCity === dropoffCity) return 0;
-  const pair = [pickupCity, dropoffCity].sort().join('-');
-  if (pair === 'Mombasa-Nairobi') return settings.nairobiMombasaRelocationKes;
-  if (pair === 'Kisumu-Nairobi') return settings.nairobiKisumuRelocationKes;
-  return settings.mombasaKisumuRelocationKes;
+function rowToVehicle(row: any): Vehicle {
+  return {
+    id: row.id,
+    hostId: row.host_id,
+    make: row.make,
+    model: row.model,
+    year: row.year,
+    plateNumber: row.plate_number,
+    city: row.city,
+    hub: row.hub,
+    category: row.category,
+    supportedModes: row.supported_modes ?? ['Self-Drive', 'Chauffeur-Driven'],
+    dailyRateKes: row.daily_rate_kes,
+    weeklyDiscountPct: row.weekly_discount_pct,
+    chauffeurDailyKes: row.chauffeur_daily_kes,
+    securityDepositKes: row.security_deposit_kes,
+    minAge: row.min_age,
+    minLicenseYears: row.min_license_years,
+    seats: row.seats,
+    transmission: row.transmission,
+    fuelType: row.fuel_type,
+    imageUrl: row.image_url,
+    hostName: row.host_name,
+    ntsaInspectionExpiry: String(row.ntsa_inspection_expiry),
+    insuranceType: row.insurance_type,
+    logbookVerified: row.logbook_verified,
+    rating: row.rating,
+    tripsCount: row.trips_count,
+    blockedDates: [],
+    gpsTrackerId: row.gps_tracker_id,
+    lastTelemetry: {
+      lat: 0,
+      lng: 0,
+      speedKmh: 0,
+      geofenceStatus: 'Inside Corridor',
+      updatedAt: new Date().toISOString(),
+    },
+  };
 }
+
+function rowToBooking(row: any): Booking {
+  return {
+    id: row.id,
+    agreementCode: row.agreement_code,
+    vehicleId: row.vehicle_id,
+    vehicleTitle: '',
+    plateNumber: '',
+    renterName: row.renter_name,
+    renterPhone: row.renter_phone,
+    kycId: row.kyc_id,
+    city: row.city,
+    dropoffCity: row.dropoff_city,
+    pickupHub: row.pickup_hub,
+    dropoffHub: row.dropoff_hub,
+    isOneWay: row.is_one_way,
+    relocationFeeKes: row.relocation_fee_kes,
+    hireMode: row.hire_mode,
+    startDate: String(row.start_date),
+    endDate: String(row.end_date),
+    days: row.days,
+    baseSubtotalKes: row.base_subtotal_kes,
+    chauffeurFeeKes: row.chauffeur_fee_kes,
+    depositKes: row.security_deposit_kes,
+    platformCommissionKes: row.platform_commission_kes,
+    totalChargedKes: row.total_charged_kes,
+    depositStatus: row.deposit_status,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+function rowToTransaction(row: any): MpesaTransaction {
+  return {
+    id: row.id,
+    bookingId: row.booking_id,
+    phone: row.msisdn,
+    amountKes: row.amount_kes,
+    channel: row.channel,
+    txType: row.tx_type,
+    checkoutRequestId: row.checkout_request_id,
+    mpesaReceiptNumber: row.mpesa_receipt_number,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+
+function rowToSettings(row: any): PlatformSettings {
+  return {
+    commissionPct: row.commission_pct,
+    nairobiMombasaRelocationKes: row.nairobi_mombasa_relocation_kes,
+    nairobiKisumuRelocationKes: row.nairobi_kisumu_relocation_kes,
+    mombasaKisumuRelocationKes: row.mombasa_kisumu_relocation_kes,
+    minSelfDriveAgeEconomy: row.min_self_drive_age_economy,
+    minSelfDriveAge4x4: row.min_self_drive_age_4x4,
+    minLicenseYears: row.min_license_years,
+  };
+}
+
+function rowToAuditLog(row: any): AuditLog {
+  return {
+    id: row.id,
+    action: row.action,
+    actorId: row.actor_id,
+    actorRole: row.actor_role,
+    targetType: row.target_type,
+    targetId: row.target_id,
+    details: row.details,
+    createdAt: row.created_at,
+  };
+}
+
+export async function getUserByPhone(phone: string): Promise<User | null> {
+  const row = await queryOne<User>(
+    'SELECT * FROM users WHERE phone = $1',
+    [phone]
+  );
+  return row ? rowToUser(row) : null;
+}
+
+export async function getUserById(id: string): Promise<User | null> {
+  const row = await queryOne<User>(
+    'SELECT * FROM users WHERE id = $1',
+    [id]
+  );
+  return row ? rowToUser(row) : null;
+}
+
+export async function createUser(
+  input: { role: UserRole; fullName: string; phone: string; email: string; password: string }
+): Promise<User> {
+  const existing = await queryOne<{ id: string }>(
+    'SELECT id FROM users WHERE phone = $1 OR email = $2',
+    [input.phone, input.email]
+  );
+  if (existing) {
+    throw new Error('USER_EXISTS');
+  }
+  const passwordHash = await hash(input.password, 12);
+  const row = await queryOne<User>(
+    `INSERT INTO users (role, full_name, phone, email, password_hash)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING *`,
+    [input.role, input.fullName.trim(), input.phone.trim(), input.email.trim().toLowerCase(), passwordHash]
+  );
+  return rowToUser(row!);
+}
+
+export async function countSuperAdmins(): Promise<number> {
+  const row = await queryOne<{ count: string }>(
+    'SELECT COUNT(*)::text AS count FROM users WHERE role = $1',
+    ['super_admin']
+  );
+  return Number(row?.count ?? 0);
+}
+
+// ---------- KYC ----------
+
+export async function createKyc(
+  input: {
+    userId: string;
+    userType: 'Kenyan Resident' | 'International Tourist';
+    fullName: string;
+    phone: string;
+    email: string;
+    idOrPassportNumber: string;
+    licenseNumber: string;
+    licenseIssueDate: string;
+    age: number;
+    yearsExperience: number;
+    kraPin?: string;
+    idpNumber?: string;
+  }
+): Promise<KycSubmission> {
+  const row = await queryOne<KycSubmission>(
+    `INSERT INTO kyc_submissions
+      (user_id, user_type, full_name, phone, email, id_or_passport_number,
+       license_number, license_issue_date, age, years_experience, kra_pin, idp_number)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+     RETURNING *`,
+    [
+      input.userId,
+      input.userType,
+      encryptField(input.fullName.trim()),
+      encryptField(input.phone.trim()),
+      encryptField(input.email.trim()),
+      encryptField(input.idOrPassportNumber.trim().toUpperCase()),
+      encryptField(input.licenseNumber.trim().toUpperCase()),
+      input.licenseIssueDate,
+      input.age,
+      input.yearsExperience,
+      input.kraPin ? encryptField(input.kraPin.trim().toUpperCase()) : null,
+      input.idpNumber ? encryptField(input.idpNumber.trim().toUpperCase()) : null,
+    ]
+  );
+  return rowToKyc(row!);
+}
+
+export async function getKycsByUser(userId: string): Promise<KycSubmission[]> {
+  const rows = await query<KycSubmission>(
+    'SELECT * FROM kyc_submissions WHERE user_id = $1 ORDER BY submitted_at DESC',
+    [userId]
+  );
+  return rows.map(rowToKyc);
+}
+
+export async function getKycById(id: string): Promise<KycSubmission | null> {
+  const row = await queryOne<KycSubmission>('SELECT * FROM kyc_submissions WHERE id = $1', [id]);
+  return row ? rowToKyc(row) : null;
+}
+
+export async function getAllKycs(): Promise<KycSubmission[]> {
+  const rows = await query<KycSubmission>('SELECT * FROM kyc_submissions ORDER BY submitted_at DESC');
+  return rows.map(rowToKyc);
+}
+
+export async function decryptKyc(k: KycSubmission): Promise<KycSubmission> {
+  return {
+    ...k,
+    fullName: decryptField(k.fullName),
+    phone: decryptField(k.phone),
+    email: decryptField(k.email),
+    idOrPassportNumber: decryptField(k.idOrPassportNumber),
+    licenseNumber: decryptField(k.licenseNumber),
+    kraPin: k.kraPin ? decryptField(k.kraPin) : undefined,
+    idpNumber: k.idpNumber ? decryptField(k.idpNumber) : undefined,
+  };
+}
+
+export async function updateKycStatus(
+  id: string,
+  status: KycSubmission['status'],
+  notes: string | undefined,
+  actorId: string | undefined,
+  actorRole: string | undefined
+): Promise<KycSubmission> {
+  const result = await withTransaction(async (client) => {
+    const updateRow = await queryOne<KycSubmission>(
+      `UPDATE kyc_submissions
+       SET status = $1, notes = COALESCE($2, notes)
+       WHERE id = $3
+       RETURNING *`,
+      [status, notes, id]
+    );
+    if (!updateRow) throw new Error('KYC_NOT_FOUND');
+    await client.query(
+      `INSERT INTO audit_logs (action, actor_id, actor_role, target_type, target_id, details)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [`kyc.${status}`, actorId, actorRole, 'kyc', id, notes]
+    );
+    return updateRow;
+  });
+  return rowToKyc(result!);
+}
+
+// ---------- Hubs ----------
+
+export async function getHubs(): Promise<HubOption[]> {
+  const rows = await query<HubOption>('SELECT * FROM hubs ORDER BY city, name');
+  return rows.map(rowToHub);
+}
+
+// ---------- Vehicles ----------
+
+export async function getVehicles(): Promise<Vehicle[]> {
+  const rows = await query<Vehicle>('SELECT * FROM vehicles WHERE is_active = TRUE ORDER BY city, make, model');
+  return rows.map(rowToVehicle);
+}
+
+export async function getVehicleById(id: string): Promise<Vehicle | null> {
+  const row = await queryOne<Vehicle>('SELECT * FROM vehicles WHERE id = $1', [id]);
+  return row ? rowToVehicle(row) : null;
+}
+
+export async function createVehicle(
+  input: {
+    make: string; model: string; year: number; plateNumber: string; city: City;
+    hub: string; category: string; dailyRateKes: number; weeklyDiscountPct?: number;
+    chauffeurDailyKes?: number; securityDepositKes: number; insuranceType?: 'Comprehensive' | 'PSV-Compliant';
+  },
+  hostId: string
+): Promise<Vehicle> {
+  const category = input.category ?? 'Economy';
+  const minAge = category === '4x4 Safari' ? 25 : 23;
+  const minLicenseYears = category === '4x4 Safari' ? 3 : 2;
+  const row = await queryOne<Vehicle>(
+    `INSERT INTO vehicles
+      (host_id, make, model, year, plate_number, city, hub, category,
+       daily_rate_kes, weekly_discount_pct, chauffeur_daily_kes,
+       security_deposit_kes, min_age, min_license_years, insurance_type, host_name)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+     RETURNING *`,
+    [
+      hostId, input.make.trim(), input.model.trim(), input.year,
+      input.plateNumber.trim().toUpperCase(), input.city, input.hub, category,
+      input.dailyRateKes, input.weeklyDiscountPct ?? 10,
+      input.chauffeurDailyKes ?? 2800, input.securityDepositKes,
+      minAge, minLicenseYears, input.insuranceType ?? 'Comprehensive',
+      input.make.trim(),
+    ]
+  );
+  return rowToVehicle(row!);
+}
+
+export async function updateVehicleAvailability(
+  vehicleId: string,
+  date: string,
+  action: 'block' | 'unblock',
+  hostId: string,
+  isAdmin: boolean
+): Promise<Vehicle | null> {
+  const vehicle = await getVehicleById(vehicleId);
+  if (!vehicle) return null;
+  if (!isAdmin && vehicle.hostId !== hostId) {
+    throw new Error('NOT_YOUR_VEHICLE');
+  }
+  if (action === 'unblock') {
+    await query('DELETE FROM vehicle_availability_blocks WHERE vehicle_id = $1 AND blocked_date = $2', [vehicleId, date]);
+  } else {
+    await query(
+      `INSERT INTO vehicle_availability_blocks (vehicle_id, blocked_date, source)
+       VALUES ($1,$2,'walk_in_host')
+       ON CONFLICT (vehicle_id, blocked_date) DO NOTHING`,
+      [vehicleId, date]
+    );
+  }
+  return getVehicleById(vehicleId);
+}
+
+// ---------- Bookings ----------
+
+export async function createBooking(
+  input: {
+    vehicleId: string;
+    renterId: string;
+    renterName: string;
+    renterPhone: string;
+    kycId?: string;
+    pickupHub: string;
+    dropoffCity: City;
+    dropoffHub: string;
+    hireMode: 'Self-Drive' | 'Chauffeur-Driven' | 'Airport Transfer';
+    startDate: string;
+    endDate: string;
+  },
+  pricing: {
+    days: number;
+    baseSubtotalKes: number;
+    chauffeurFeeKes: number;
+    relocationFeeKes: number;
+    depositKes: number;
+    platformCommissionKes: number;
+    totalChargedKes: number;
+  },
+  vehicle: { plateNumber: string; city: City; make: string; model: string; year: number }
+): Promise<Booking> {
+  return withTransaction(async (client) => {
+    // Serialize concurrent booking attempts for the same vehicle so two
+    // simultaneous requests cannot both reserve overlapping dates.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [input.vehicleId]);
+
+    const blockingStatuses = ['awaiting_payment', 'confirmed', 'active_trip'];
+    const conflict = await client.query<{ id: string }>(
+      `SELECT id FROM bookings
+       WHERE vehicle_id = $1 AND status = ANY($2::text[])
+         AND end_date > $3::date AND start_date < $4::date
+       LIMIT 1`,
+      [input.vehicleId, blockingStatuses, input.startDate, input.endDate]
+    );
+    if (conflict.rows.length > 0) {
+      throw new Error('BOOKING_OVERLAP');
+    }
+
+    const agreementCode = `MSF-2026-${Math.floor(1000 + Math.random() * 9000)}`;
+    const row = await queryOne<Booking>(
+      `INSERT INTO bookings
+        (agreement_code, vehicle_id, renter_id, renter_name, renter_phone, kyc_id,
+         city, dropoff_city, pickup_hub, dropoff_hub, is_one_way, hire_mode,
+         start_date, end_date, days, base_subtotal_kes, chauffeur_fee_kes,
+         relocation_fee_kes, security_deposit_kes, platform_commission_kes,
+         total_charged_kes, status, deposit_status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+       RETURNING *`,
+      [
+        agreementCode, input.vehicleId, input.renterId, input.renterName, input.renterPhone,
+        input.kycId, vehicle.city, input.dropoffCity, input.pickupHub, input.dropoffHub,
+        vehicle.city !== input.dropoffCity, input.hireMode,
+        input.startDate, input.endDate, pricing.days, pricing.baseSubtotalKes,
+        pricing.chauffeurFeeKes, pricing.relocationFeeKes, pricing.depositKes,
+        pricing.platformCommissionKes, pricing.totalChargedKes,
+        'awaiting_payment', pricing.depositKes > 0 ? 'pending' : 'released',
+      ]
+    );
+    const booking = rowToBooking(row!);
+    booking.vehicleTitle = `${vehicle.make} ${vehicle.model} (${vehicle.year})`;
+    booking.plateNumber = vehicle.plateNumber;
+    return booking;
+  });
+}
+
+export async function getBookingsByUser(userId: string): Promise<Booking[]> {
+  const rows = await query<any>(
+    `SELECT b.*, v.make, v.model, v.year, v.plate_number
+     FROM bookings b
+     JOIN vehicles v ON v.id = b.vehicle_id
+     WHERE b.renter_id = $1
+     ORDER BY b.created_at DESC`,
+    [userId]
+  );
+  return rows.map((row) => {
+    const b = rowToBooking(row);
+    b.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
+    b.plateNumber = row.plate_number;
+    return b;
+  });
+}
+
+export async function getBookingById(id: string): Promise<Booking | null> {
+  const row = await queryOne<any>(
+    `SELECT b.*, v.make, v.model, v.year, v.plate_number
+     FROM bookings b
+     JOIN vehicles v ON v.id = b.vehicle_id
+     WHERE b.id = $1`,
+    [id]
+  );
+  if (!row) return null;
+  const b = rowToBooking(row);
+  b.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
+  b.plateNumber = row.plate_number;
+  return b;
+}
+
+// ---------- M-Pesa transactions ----------
+
+export async function createTransaction(input: {
+  bookingId: string; phone: string; amountKes: number;
+  channel: 'M-Pesa Express' | 'International Card';
+  txType: 'Booking Payment' | 'Security Deposit Escrow' | 'Deposit Release' | 'Host Payout B2C';
+  checkoutRequestId: string;
+}): Promise<MpesaTransaction> {
+  const row = await queryOne<MpesaTransaction>(
+    `INSERT INTO mpesa_transactions
+      (booking_id, msisdn, amount_kes, channel, tx_type, checkout_request_id, status)
+     VALUES ($1,$2,$3,$4,$5,$6,'pending_stk')
+     RETURNING *`,
+    [input.bookingId, input.phone, input.amountKes, input.channel, input.txType, input.checkoutRequestId]
+  );
+  return rowToTransaction(row!);
+}
+
+export async function getTransactionByCheckoutRequestId(checkoutRequestId: string): Promise<MpesaTransaction | null> {
+  const row = await queryOne<MpesaTransaction>(
+    'SELECT * FROM mpesa_transactions WHERE checkout_request_id = $1',
+    [checkoutRequestId]
+  );
+  return row ? rowToTransaction(row) : null;
+}
+
+export async function updateTransactionStatus(
+  checkoutRequestId: string,
+  status: MpesaTransaction['status'],
+  updates: { mpesaReceiptNumber?: string; resultCode?: number; resultDesc?: string }
+): Promise<void> {
+  await query(
+    `UPDATE mpesa_transactions
+     SET status = $1, mpesa_receipt_number = COALESCE($2, mpesa_receipt_number),
+         result_code = COALESCE($3, result_code), result_desc = COALESCE($4, result_desc),
+         updated_at = NOW()
+     WHERE checkout_request_id = $5`,
+    [status, updates.mpesaReceiptNumber, updates.resultCode, updates.resultDesc, checkoutRequestId]
+  );
+}
+
+// ---------- Settings ----------
+
+export async function getSettings(): Promise<PlatformSettings> {
+  let row = await queryOne<PlatformSettings>('SELECT * FROM platform_settings WHERE id = 1');
+  if (!row) {
+    row = await queryOne<PlatformSettings>(
+      `INSERT INTO platform_settings (commission_pct, nairobi_mombasa_relocation_kes,
+        nairobi_kisumu_relocation_kes, mombasa_kisumu_relocation_kes,
+        min_self_drive_age_economy, min_self_drive_age_4x4, min_license_years)
+       VALUES (15, 18000, 14500, 24000, 23, 25, 2)
+       RETURNING *`
+    );
+  }
+  return rowToSettings(row!);
+}
+
+export async function updateSettings(updates: Partial<PlatformSettings>): Promise<PlatformSettings> {
+  const fields: string[] = [];
+  const values: unknown[] = [];
+  let i = 1;
+  const map: Record<string, string> = {
+    commissionPct: 'commission_pct',
+    nairobiMombasaRelocationKes: 'nairobi_mombasa_relocation_kes',
+    nairobiKisumuRelocationKes: 'nairobi_kisumu_relocation_kes',
+    mombasaKisumuRelocationKes: 'mombasa_kisumu_relocation_kes',
+    minSelfDriveAgeEconomy: 'min_self_drive_age_economy',
+    minSelfDriveAge4x4: 'min_self_drive_age_4x4',
+    minLicenseYears: 'min_license_years',
+  };
+  for (const [key, col] of Object.entries(map)) {
+    const val = (updates as any)[key];
+    if (val !== undefined) {
+      fields.push(`${col} = $${i++}`);
+      values.push(val);
+    }
+  }
+  if (fields.length === 0) return getSettings();
+  fields.push(`updated_at = NOW()`);
+  values.push(1);
+  await query(
+    `UPDATE platform_settings SET ${fields.join(', ')} WHERE id = $${i}`,
+    values
+  );
+  return getSettings();
+}
+
+// ---------- Telemetry ----------
+
+export async function createTelemetryEvent(input: {
+  vehicleId: string; lat: number; lng: number; speedKmh: number;
+  geofenceStatus: 'Inside Corridor' | 'Border Alert' | 'Speed Alert';
+  recordedAt?: string;
+}): Promise<GpsTelemetryEvent> {
+  const row = await queryOne<any>(
+    `INSERT INTO gps_telemetry_events
+      (vehicle_id, lat, lng, speed_kmh, geofence_status, recorded_at)
+     VALUES ($1,$2,$3,$4,$5, COALESCE($6, NOW()))
+     RETURNING *`,
+    [input.vehicleId, input.lat, input.lng, input.speedKmh, input.geofenceStatus, input.recordedAt]
+  );
+  return {
+    id: row.id,
+    vehicleId: row.vehicle_id,
+    plateNumber: '',
+    city: '' as City,
+    lat: row.lat,
+    lng: row.lng,
+    speedKmh: Number(row.speed_kmh),
+    geofenceStatus: row.geofence_status,
+    timestamp: row.recorded_at,
+  };
+}
+
+export async function getTelemetryEvents(vehicleId?: string): Promise<GpsTelemetryEvent[]> {
+  if (vehicleId) {
+    const rows = await query<any>(
+      'SELECT * FROM gps_telemetry_events WHERE vehicle_id = $1 ORDER BY recorded_at DESC LIMIT 50',
+      [vehicleId]
+    );
+    return rows.map((r) => ({
+      id: r.id, vehicleId: r.vehicle_id, plateNumber: '', city: '' as City,
+      lat: r.lat, lng: r.lng, speedKmh: Number(r.speed_kmh),
+      geofenceStatus: r.geofence_status, timestamp: r.recorded_at,
+    }));
+  }
+  const rows = await query<any>(
+    'SELECT * FROM gps_telemetry_events ORDER BY recorded_at DESC LIMIT 50'
+  );
+  return rows.map((r) => ({
+    id: r.id, vehicleId: r.vehicle_id, plateNumber: '', city: '' as City,
+    lat: r.lat, lng: r.lng, speedKmh: Number(r.speed_kmh),
+    geofenceStatus: r.geofence_status, timestamp: r.recorded_at,
+  }));
+}
+
+// ---------- Audit ----------
+
+export async function createAuditLog(input: {
+  action: string; actorId?: string; actorRole?: string;
+  targetType: string; targetId: string; details?: string;
+}): Promise<AuditLog> {
+  const row = await queryOne<AuditLog>(
+    `INSERT INTO audit_logs (action, actor_id, actor_role, target_type, target_id, details)
+     VALUES ($1,$2,$3,$4,$5,$6)
+     RETURNING *`,
+    [input.action, input.actorId, input.actorRole, input.targetType, input.targetId, input.details]
+  );
+  return rowToAuditLog(row!);
+}
+
+export async function getAuditLogs(limitCount = 100): Promise<AuditLog[]> {
+  const rows = await query<AuditLog>(
+    'SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT $1',
+    [limitCount]
+  );
+  return rows.map(rowToAuditLog);
+}
+
+// ---------- Lifecycle ----------
+
+export async function closeDb(): Promise<void> {
+  await getPool().end();
+}
+
+export function getDbPool() {
+  return getPool();
+}
+
+export type {
+  User,
+  Booking,
+  KycSubmission,
+  MpesaTransaction,
+  Vehicle,
+  City,
+  HireMode,
+  InspectionChecklist,
+  GpsTelemetryEvent,
+  PlatformSettings,
+} from '../src/types/marketplace.ts';

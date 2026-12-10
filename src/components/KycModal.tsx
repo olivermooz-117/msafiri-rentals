@@ -274,9 +274,9 @@ export function KycModal({ kycSubmissions, onClose, onSubmitted }: KycModalProps
                   </div>
                   <span
                     className={`font-medium ${
-                      item.status === 'Verified'
+                      item.status === 'verified'
                         ? 'text-[#047857]'
-                        : item.status === 'Rejected'
+                        : item.status === 'rejected'
                           ? 'text-[#DC2626]'
                           : 'text-[#D97706]'
                     }`}

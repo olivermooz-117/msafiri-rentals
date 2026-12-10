@@ -74,9 +74,9 @@ export function TripsView({
                     <span aria-hidden="true">·</span>
                     <span
                       className={`font-medium ${
-                        booking.status === 'Completed'
+                        booking.status === 'completed'
                           ? 'text-[#047857]'
-                          : booking.status === 'Disputed'
+                          : booking.status === 'disputed'
                             ? 'text-[#DC2626]'
                             : 'text-[#111827]'
                       }`}
@@ -94,7 +94,7 @@ export function TripsView({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
-                  {!booking.preInspection && booking.status !== 'Awaiting Payment' && (
+                  {!booking.preInspection && booking.status !== 'awaiting_payment' && (
                     <button
                       onClick={() => setInspectionTarget({ booking, stage: 'Pre-Trip' })}
                       className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#047857] hover:bg-[#065F46] rounded-lg transition-colors whitespace-nowrap shrink-0"

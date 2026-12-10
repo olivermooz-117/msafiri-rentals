@@ -17,3 +17,7 @@ coverage/
 .env
 .env.*
 !.env.example
+
+# Local data / JSON persistence backup (obsolete; PostgreSQL is the production database)
+data/
+*.backup

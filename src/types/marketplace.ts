@@ -1,5 +1,18 @@
 export type City = 'Nairobi' | 'Mombasa' | 'Kisumu';
 
+export type UserRole = 'renter' | 'host' | 'super_admin';
+
+export interface User {
+  id: string;
+  role: UserRole;
+  fullName: string;
+  phone: string;
+  email: string;
+  passwordHash: string;
+  emailVerified: boolean;
+  createdAt: string;
+}
+
 export type HireMode = 'Self-Drive' | 'Chauffeur-Driven' | 'Airport Transfer';
 
 export type VehicleCategory =
@@ -59,6 +72,7 @@ export type KycUserType = 'Kenyan Resident' | 'International Tourist';
 
 export interface KycSubmission {
   id: string;
+  userId?: string;
   userType: KycUserType;
   fullName: string;
   phone: string;
@@ -70,7 +84,7 @@ export interface KycSubmission {
   age: number;
   kraPin?: string;
   idpNumber?: string;
-  status: 'Pending Review' | 'Verified' | 'Rejected';
+  status: 'pending_review' | 'verified' | 'rejected';
   submittedAt: string;
   notes?: string;
 }
@@ -88,7 +102,7 @@ export interface MpesaTransaction {
     | 'Host Payout B2C';
   checkoutRequestId: string;
   mpesaReceiptNumber: string;
-  status: 'Pending STK' | 'Escrow Held' | 'Settled' | 'Released' | 'Failed';
+  status: 'pending_stk' | 'escrow_held' | 'settled' | 'released' | 'failed';
   createdAt: string;
 }
 
@@ -138,13 +152,14 @@ export interface Booking {
   depositKes: number;
   platformCommissionKes: number;
   totalChargedKes: number;
-  depositStatus: 'Pending' | 'Held in Escrow' | 'Released' | 'Claimed';
+  depositStatus: 'pending' | 'held_in_escrow' | 'released' | 'claimed';
   status:
-    | 'Awaiting Payment'
-    | 'Confirmed'
-    | 'Active Trip'
-    | 'Completed'
-    | 'Disputed';
+    | 'awaiting_payment'
+    | 'confirmed'
+    | 'active_trip'
+    | 'completed'
+    | 'disputed'
+    | 'cancelled';
   createdAt: string;
   preInspection?: InspectionChecklist;
   postInspection?: InspectionChecklist;
@@ -180,4 +195,17 @@ export interface BootstrapPayload {
   transactions: MpesaTransaction[];
   telemetryEvents: GpsTelemetryEvent[];
   settings: PlatformSettings;
+  users: User[];
+  auditLogs: AuditLog[];
+}
+
+export interface AuditLog {
+  id: string;
+  action: string;
+  actorId?: string;
+  actorRole?: string;
+  targetType: string;
+  targetId: string;
+  details?: string;
+  createdAt: string;
 }
