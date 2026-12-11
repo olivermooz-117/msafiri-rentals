@@ -71,11 +71,43 @@ describe('Database Migrations', () => {
     fs.unlinkSync(badFile);
   });
 
+  it('validates dropoff_city independently from city', async () => {
+    const result = await getDbPool().query<{ definition: string }>(
+      `SELECT pg_get_constraintdef(oid) AS definition
+       FROM pg_constraint
+       WHERE conrelid = 'bookings'::regclass
+         AND conname = 'bookings_dropoff_city_valid'`
+    );
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0].definition).toContain('dropoff_city');
+    expect(result.rows[0].definition).toContain('Nairobi');
+  });
+
   it('schema_migrations table exists and is queryable', async () => {
     const pool = getDbPool();
     const result = await pool.query(
       "SELECT count(*) FROM information_schema.tables WHERE table_name = 'schema_migrations'"
     );
     expect(Number(result.rows[0].count)).toBe(1);
+  });
+
+  it('migration 004 adds structured damage columns to inspection_checklists', async () => {
+    const pool = getDbPool();
+    const columns = await pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_name = 'inspection_checklists'
+       AND column_name IN ('damage_reported', 'damage_category', 'damage_severity')
+       ORDER BY column_name`
+    );
+    const names = columns.rows.map((r) => r.column_name);
+    expect(names).toContain('damage_reported');
+    expect(names).toContain('damage_category');
+    expect(names).toContain('damage_severity');
+  });
+
+  it('migration 004 is idempotent (re-apply does not fail)', async () => {
+    const applied = await runMigrations();
+    expect(applied.length).toBe(0); // all already applied
   });
 });

@@ -78,26 +78,51 @@ export const bookingSchema = z.object({
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'End date must be YYYY-MM-DD.'),
 });
 
-export const inspectionSchema = z.object({
-  stage: z.enum(['Pre-Trip', 'Post-Trip']),
-  odometerKm: z.coerce.number().nonnegative().max(9999999),
-  fuelLevelPct: z.coerce.number().min(0).max(100),
-  spareWheelOk: z.boolean().default(true),
-  tireTreadOk: z.boolean().default(true),
-  photosChecked: z
-    .object({
-      front: z.boolean().default(true),
-      rear: z.boolean().default(true),
-      leftSide: z.boolean().default(true),
-      rightSide: z.boolean().default(true),
-      interior: z.boolean().default(true),
-      dashboard: z.boolean().default(true),
-    })
-    .default({ front: true, rear: true, leftSide: true, rightSide: true, interior: true, dashboard: true }),
-  damageNotes: z.string().max(2000).default(''),
-  renterSignature: z.string().min(1, 'Renter signature is required.').max(100),
-  hostSignature: z.string().min(1, 'Host signature is required.').max(100),
-});
+export const DamageCategorySchema = z.enum([
+  'bodywork',
+  'glass',
+  'interior',
+  'mechanical',
+  'tires',
+  'other',
+]);
+
+export const DamageSeveritySchema = z.enum(['minor', 'moderate', 'severe']);
+
+export const inspectionSchema = z
+  .object({
+    stage: z.enum(['Pre-Trip', 'Post-Trip']),
+    odometerKm: z.coerce.number().nonnegative().max(9999999),
+    fuelLevelPct: z.coerce.number().min(0).max(100),
+    spareWheelOk: z.boolean().default(true),
+    tireTreadOk: z.boolean().default(true),
+    photosChecked: z
+      .object({
+        front: z.boolean().default(true),
+        rear: z.boolean().default(true),
+        leftSide: z.boolean().default(true),
+        rightSide: z.boolean().default(true),
+        interior: z.boolean().default(true),
+        dashboard: z.boolean().default(true),
+      })
+      .default({ front: true, rear: true, leftSide: true, rightSide: true, interior: true, dashboard: true }),
+    damageReported: z.boolean().default(false),
+    damageCategory: DamageCategorySchema.optional(),
+    damageSeverity: DamageSeveritySchema.optional(),
+    damageNotes: z.string().max(2000).default(''),
+    renterSignature: z.string().min(1, 'Renter signature is required.').max(100),
+    hostSignature: z.string().min(1, 'Host signature is required.').max(100),
+  })
+  .refine(
+    (data) => {
+      if (!data.damageReported) return true;
+      return Boolean(data.damageCategory && data.damageSeverity);
+    },
+    {
+      message: 'Damage category and severity are required when damage is reported.',
+      path: ['damageCategory'],
+    }
+  );
 
 export const settingsPatchSchema = z.object({
   commissionPct: z.coerce.number().min(0).max(100).optional(),
@@ -135,6 +160,8 @@ export type VehicleInput = z.infer<typeof vehicleSchema>;
 export type AvailabilityPatchInput = z.infer<typeof availabilityPatchSchema>;
 export type BookingInput = z.infer<typeof bookingSchema>;
 export type InspectionInput = z.infer<typeof inspectionSchema>;
+export type DamageCategory = z.infer<typeof DamageCategorySchema>;
+export type DamageSeverity = z.infer<typeof DamageSeveritySchema>;
 export type SettingsPatchInput = z.infer<typeof settingsPatchSchema>;
 export type MpesaStkPushInput = z.infer<typeof mpesaStkPushSchema>;
 export type GpsTelemetryInput = z.infer<typeof gpsTelemetrySchema>;

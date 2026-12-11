@@ -108,8 +108,18 @@ export function BookingModal({
     return settings.mombasaKisumuRelocationKes;
   }, [dropoffCity, vehicle.city, settings]);
 
+  const pickupHubOption = pickupHubs.find((hub) => hub.name === pickupHub);
+  const dropoffHubOption = dropoffHubs.find((hub) => hub.name === dropoffHub);
+
+  const deliveryFeeKes =
+    pickupHubOption && dropoffHubOption
+      ? pickupHubOption.id === dropoffHubOption.id
+        ? pickupHubOption.deliveryFeeKes
+        : pickupHubOption.deliveryFeeKes + dropoffHubOption.deliveryFeeKes
+      : 0;
+
   const depositKes = hireMode === 'Airport Transfer' ? 0 : vehicle.securityDepositKes;
-  const totalKes = baseSubtotal + chauffeurFee + relocationFee + depositKes;
+  const totalKes = baseSubtotal + chauffeurFee + relocationFee + deliveryFeeKes + depositKes;
 
   function handleSelectKyc(id: string) {
     setSelectedKycId(id);
@@ -239,8 +249,7 @@ export function BookingModal({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#]
-6B7280] mb-1">
+                  <label className="block text-xs font-medium text-[#6B7280] mb-1">
                     Pickup hub
                   </label>
                   <select
@@ -326,6 +335,12 @@ export function BookingModal({
                       <span className="font-mono-tabular">{formatKes(relocationFee)}</span>
                     </div>
                   )}
+                  {deliveryFeeKes > 0 && (
+                    <div className="flex justify-between text-sm">
+                      <span className="text-[#6B7280]">Hub delivery and handover</span>
+                      <span className="font-mono-tabular">{formatKes(deliveryFeeKes)}</span>
+                    </div>
+                  )}
                   {depositKes > 0 && (
                     <div className="flex justify-between text-sm">
                       <span className="text-[#6B7280]">Security deposit</span>
@@ -340,8 +355,7 @@ export function BookingModal({
               </div>
 
               <div className="pt-4">
-                <label className="block text-xs font-medium text-[#]
-6B7280] mb-2">
+                <label className="block text-xs font-medium text-[#6B7280] mb-2">
                   Renter name
                 </label>
                 <input
@@ -349,8 +363,7 @@ export function BookingModal({
                   onChange={(e) => setRenterName(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:border-[#047857]"
                 />
-                <label className="block text-xs font-medium text-[#]
-6B7280] mb-1 mt-3">
+                <label className="block text-xs font-medium text-[#6B7280] mb-1 mt-3">
                   Renter phone
                 </label>
                 <input
@@ -387,8 +400,7 @@ export function BookingModal({
                 to {renterPhone}
               </p>
               <div className="pt-3 border-t border-[#E5E7EB] space-y-3">
-                <label className="block text-xs font-medium text-[#]
-6B7280] mb-1">
+                <label className="block text-xs font-medium text-[#6B7280] mb-1">
                   Channel
                 </label>
                 <select

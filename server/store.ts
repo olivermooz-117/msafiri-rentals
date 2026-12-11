@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { compare, hash } from 'bcryptjs';
 import { encryptField, decryptField } from './crypto.ts';
 import {
@@ -130,6 +131,7 @@ function rowToBooking(row: any): Booking {
     days: row.days,
     baseSubtotalKes: row.base_subtotal_kes,
     chauffeurFeeKes: row.chauffeur_fee_kes,
+    deliveryFeeKes: row.delivery_fee_kes ?? 0,
     depositKes: row.security_deposit_kes,
     platformCommissionKes: row.platform_commission_kes,
     totalChargedKes: row.total_charged_kes,
@@ -147,8 +149,9 @@ function rowToTransaction(row: any): MpesaTransaction {
     amountKes: row.amount_kes,
     channel: row.channel,
     txType: row.tx_type,
-    checkoutRequestId: row.checkout_request_id,
-    mpesaReceiptNumber: row.mpesa_receipt_number,
+    checkoutRequestId: row.checkout_request_id ?? null,
+    merchantRequestId: row.merchant_request_id ?? null,
+    mpesaReceiptNumber: row.mpesa_receipt_number ?? null,
     status: row.status,
     createdAt: row.created_at,
   };
@@ -417,6 +420,7 @@ export async function createBooking(
     baseSubtotalKes: number;
     chauffeurFeeKes: number;
     relocationFeeKes: number;
+    deliveryFeeKes: number;
     depositKes: number;
     platformCommissionKes: number;
     totalChargedKes: number;
@@ -426,13 +430,22 @@ export async function createBooking(
   return withTransaction(async (client) => {
     // Serialize concurrent booking attempts for the same vehicle so two
     // simultaneous requests cannot both reserve overlapping dates.
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1::text))', [input.vehicleId]);
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', [input.vehicleId]);
 
     const blockingStatuses = ['awaiting_payment', 'confirmed', 'active_trip'];
     const conflict = await client.query<{ id: string }>(
       `SELECT id FROM bookings
        WHERE vehicle_id = $1 AND status = ANY($2::text[])
-         AND end_date > $3::date AND start_date < $4::date
+         AND
+           (CASE WHEN end_date = start_date
+                 THEN end_date + 1
+                 ELSE end_date
+            END) > $3::date
+         AND start_date <
+           (CASE WHEN $4::date = $3::date
+                 THEN $4::date + 1
+                 ELSE $4::date
+            END)
        LIMIT 1`,
       [input.vehicleId, blockingStatuses, input.startDate, input.endDate]
     );
@@ -440,26 +453,31 @@ export async function createBooking(
       throw new Error('BOOKING_OVERLAP');
     }
 
-    const agreementCode = `MSF-2026-${Math.floor(1000 + Math.random() * 9000)}`;
-    const row = await queryOne<Booking>(
+    const agreementYear = new Intl.DateTimeFormat('en', {
+      timeZone: 'Africa/Nairobi',
+      year: 'numeric',
+    }).format(new Date());
+    const agreementCode = `MSF-${agreementYear}-${randomBytes(16).toString('hex').toUpperCase()}`;
+    const inserted = await client.query<Booking>(
       `INSERT INTO bookings
         (agreement_code, vehicle_id, renter_id, renter_name, renter_phone, kyc_id,
          city, dropoff_city, pickup_hub, dropoff_hub, is_one_way, hire_mode,
          start_date, end_date, days, base_subtotal_kes, chauffeur_fee_kes,
-         relocation_fee_kes, security_deposit_kes, platform_commission_kes,
-         total_charged_kes, status, deposit_status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+         delivery_fee_kes, relocation_fee_kes, security_deposit_kes,
+         platform_commission_kes, total_charged_kes, status, deposit_status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
        RETURNING *`,
       [
         agreementCode, input.vehicleId, input.renterId, input.renterName, input.renterPhone,
         input.kycId, vehicle.city, input.dropoffCity, input.pickupHub, input.dropoffHub,
         vehicle.city !== input.dropoffCity, input.hireMode,
         input.startDate, input.endDate, pricing.days, pricing.baseSubtotalKes,
-        pricing.chauffeurFeeKes, pricing.relocationFeeKes, pricing.depositKes,
-        pricing.platformCommissionKes, pricing.totalChargedKes,
+        pricing.chauffeurFeeKes, pricing.deliveryFeeKes, pricing.relocationFeeKes,
+        pricing.depositKes, pricing.platformCommissionKes, pricing.totalChargedKes,
         'awaiting_payment', pricing.depositKes > 0 ? 'pending' : 'released',
       ]
     );
+    const row = inserted.rows[0];
     const booking = rowToBooking(row!);
     booking.vehicleTitle = `${vehicle.make} ${vehicle.model} (${vehicle.year})`;
     booking.plateNumber = vehicle.plateNumber;
@@ -481,6 +499,24 @@ export async function getBookingsByUser(userId: string): Promise<Booking[]> {
     b.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
     b.plateNumber = row.plate_number;
     return b;
+  });
+}
+
+export async function getBookingsByHost(hostId: string): Promise<Booking[]> {
+  const rows = await query<any>(
+    `SELECT b.*, v.make, v.model, v.year, v.plate_number
+     FROM bookings b
+     JOIN vehicles v ON v.id = b.vehicle_id
+     WHERE v.host_id = $1
+     ORDER BY b.created_at DESC`,
+    [hostId]
+  );
+
+  return rows.map((row) => {
+    const booking = rowToBooking(row);
+    booking.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
+    booking.plateNumber = row.plate_number;
+    return booking;
   });
 }
 
@@ -632,6 +668,41 @@ export async function getTelemetryEvents(vehicleId?: string): Promise<GpsTelemet
     id: r.id, vehicleId: r.vehicle_id, plateNumber: '', city: '' as City,
     lat: r.lat, lng: r.lng, speedKmh: Number(r.speed_kmh),
     geofenceStatus: r.geofence_status, timestamp: r.recorded_at,
+  }));
+}
+
+export async function getTelemetryEventsByHost(
+  hostId: string,
+  vehicleId?: string
+): Promise<GpsTelemetryEvent[]> {
+  const params: unknown[] = [hostId];
+
+  let sql = `
+    SELECT e.*
+    FROM gps_telemetry_events e
+    JOIN vehicles v ON v.id = e.vehicle_id
+    WHERE v.host_id = $1
+  `;
+
+  if (vehicleId) {
+    params.push(vehicleId);
+    sql += ` AND e.vehicle_id = $2`;
+  }
+
+  sql += ` ORDER BY e.recorded_at DESC LIMIT 50`;
+
+  const rows = await query<any>(sql, params);
+
+  return rows.map((row) => ({
+    id: row.id,
+    vehicleId: row.vehicle_id,
+    plateNumber: '',
+    city: '' as City,
+    lat: row.lat,
+    lng: row.lng,
+    speedKmh: Number(row.speed_kmh),
+    geofenceStatus: row.geofence_status,
+    timestamp: row.recorded_at,
   }));
 }
 

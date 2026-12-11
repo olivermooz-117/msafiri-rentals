@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { createServer } from 'node:http';
 import { app } from '../server.ts';
+import { setDarajaTransportForTests } from '../server/mpesa.ts';
+import { Response as UndiciResponse } from 'undici';
 import {
   bootstrapTestDb,
   teardownTestDb,
@@ -13,6 +15,49 @@ import {
 
 let server: ReturnType<typeof createServer>;
 let vehicleId: string;
+let queryResultCode = '0';
+
+function installMockDarajaTransport() {
+  setDarajaTransportForTests(async (input, init) => {
+    const url = String(input);
+
+    if (url.includes('/oauth/v1/generate')) {
+      return new UndiciResponse(JSON.stringify({
+        access_token: 'test-access-token',
+        expires_in: '3600',
+      }), { status: 200 });
+    }
+
+    if (url.includes('/mpesa/stkpush/v1/processrequest')) {
+      return new UndiciResponse(JSON.stringify({
+        MerchantRequestID: 'merchant-test-123',
+        CheckoutRequestID: 'ws_CO_test_123',
+        ResponseCode: '0',
+        ResponseDescription: 'Accepted',
+        CustomerMessage: 'Success',
+      }), { status: 200 });
+    }
+
+    if (url.includes('/mpesa/stkpushquery/v1/query')) {
+      const body = typeof init?.body === 'string'
+        ? JSON.parse(init.body)
+        : {};
+
+      return new UndiciResponse(JSON.stringify({
+        ResponseCode: '0',
+        ResponseDescription: 'Query accepted',
+        MerchantRequestID: 'merchant-test-123',
+        CheckoutRequestID: body.CheckoutRequestID,
+        ResultCode: queryResultCode,
+        ResultDesc: queryResultCode === '0'
+          ? 'The service request is processed successfully.'
+          : 'Payment was not completed.',
+      }), { status: 200 });
+    }
+
+    throw new Error(`Unexpected Daraja test request: ${url}`);
+  });
+}
 
 beforeAll(async () => {
   process.env.DATABASE_URL = 'postgresql://msafiri:msafiri_dev_password@localhost:5432/msafiri_test';
@@ -39,6 +84,9 @@ async function queryOne<T = { id: string }>(sql: string, params: unknown[] = [])
 }
 
 async function verifiedRenterWithBooking(app: any) {
+  queryResultCode = '0';
+  installMockDarajaTransport();
+
   const { agent, cookie, csrfToken } = await createRenterAgent(app);
   await agent
     .post('/api/kyc')
@@ -86,8 +134,8 @@ async function verifiedRenterWithBooking(app: any) {
     .set('Cookie', cookie)
     .set('X-CSRF-Token', csrfToken)
     .send({ bookingId: booking.body.id, phone: '254712345678' });
-  expect(stk.status).toBe(200);
-  expect(stk.body.darajaConfigured).toBe(false);
+  expect(stk.status).toBe(202);
+  expect(stk.body.darajaConfigured).toBe(true);
   const tx = await queryOne<{ status: string }>(`SELECT status FROM mpesa_transactions WHERE checkout_request_id = $1`, [stk.body.checkoutRequestId]);
   expect(tx!.status).toBe('pending_stk');
 
@@ -101,14 +149,14 @@ describe('Payments', () => {
     expect(b!.status).toBe('awaiting_payment');
   });
 
-  it('successful callback confirms booking (no fake receipt)', async () => {
+  it('verified Safaricom query confirms booking without trusting a callback receipt', async () => {
     const { agent, checkoutRequestId, bookingId } = await verifiedRenterWithBooking(app);
     const res = await request(app)
       .post('/api/mpesa/callback')
       .send({
         Body: {
           stkCallback: {
-            MerchantRequestID: 'x',
+            MerchantRequestID: 'merchant-test-123',
             CheckoutRequestID: checkoutRequestId,
             ResultCode: 0,
             ResultDesc: 'success',
@@ -121,21 +169,22 @@ describe('Payments', () => {
 
     const b = await queryOne<{ status: string; deposit_status: string }>(`SELECT status, deposit_status FROM bookings WHERE id = $1`, [bookingId]);
     expect(b!.status).toBe('confirmed');
-    expect(b!.deposit_status).toBe('held_in_escrow');
+    expect(b!.deposit_status).toBe('pending');
 
     const tx = await queryOne<{ status: string; mpesa_receipt_number: string }>(`SELECT status, mpesa_receipt_number FROM mpesa_transactions WHERE checkout_request_id = $1`, [checkoutRequestId]);
     expect(tx!.status).toBe('settled');
-    expect(tx!.mpesa_receipt_number).toBe('UL123456');
+    expect(tx!.mpesa_receipt_number).toBeNull();
   });
 
   it('failed callback does not confirm booking', async () => {
     const { agent, checkoutRequestId, bookingId } = await verifiedRenterWithBooking(app);
+    queryResultCode = '1';
     await request(app)
       .post('/api/mpesa/callback')
       .send({
         Body: {
           stkCallback: {
-            MerchantRequestID: 'x',
+            MerchantRequestID: 'merchant-test-123',
             CheckoutRequestID: checkoutRequestId,
             ResultCode: 1,
             ResultDesc: 'Insufficient funds',
@@ -153,7 +202,7 @@ describe('Payments', () => {
     const base = {
       Body: {
         stkCallback: {
-          MerchantRequestID: 'x',
+          MerchantRequestID: 'merchant-test-123',
           CheckoutRequestID: checkoutRequestId,
           ResultCode: 0,
           ResultDesc: 'success',
@@ -168,6 +217,36 @@ describe('Payments', () => {
     expect(r2.body.duplicate).toBe(true);
     const count = await queryOne<{ c: number }>(`SELECT count(*)::int AS c FROM bookings WHERE id = $1`, [bookingId]);
     expect(count!.c).toBe(1);
+  });
+
+
+  it('forged success callback cannot override a failed Safaricom query', async () => {
+    const { checkoutRequestId, bookingId } = await verifiedRenterWithBooking(app);
+
+    queryResultCode = '1032';
+
+    const response = await request(app)
+      .post('/api/mpesa/callback')
+      .send({
+        Body: {
+          stkCallback: {
+            MerchantRequestID: 'merchant-test-123',
+            CheckoutRequestID: checkoutRequestId,
+            ResultCode: 0,
+            ResultDesc: 'forged success',
+          },
+        },
+      });
+
+    expect(response.status).toBe(200);
+    expect(response.body.success).toBe(false);
+
+    const booking = await queryOne<{ status: string }>(
+      'SELECT status FROM bookings WHERE id = $1',
+      [bookingId]
+    );
+
+    expect(booking!.status).toBe('awaiting_payment');
   });
 
   it('STK push alone does not mark booking settled', async () => {

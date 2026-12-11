@@ -31,6 +31,15 @@ function userWithoutPassword(user: User) {
   return rest;
 }
 
+function regenerateSession(session: AuthenticatedRequest['session']): Promise<void> {
+  return new Promise((resolve, reject) => {
+    session.regenerate((err?: Error | null) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
 router.post(
   '/register',
   validationMiddleware(registerSchema),
@@ -43,6 +52,10 @@ router.post(
       email: input.email,
       password: input.password,
     });
+
+    // Regenerate the session ID to prevent session fixation. Authenticated
+    // data is only written to the new session after regeneration succeeds.
+    await regenerateSession(req.session);
 
     req.session.userId = user.id;
     req.session.role = user.role;
@@ -70,6 +83,10 @@ router.post(
     if (!valid) {
       throw new AppError('Invalid phone number or password.', 401);
     }
+
+    // Regenerate the session ID to prevent session fixation. Authenticated
+    // data is only written to the new session after regeneration succeeds.
+    await regenerateSession(req.session);
 
     req.session.userId = user.id;
     req.session.role = user.role;

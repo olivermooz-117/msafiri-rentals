@@ -575,7 +575,7 @@ export default function App() {
                               }
                               setBookingVehicle(vehicle);
                             }}
-                            className={`px-4 py-2 text-xs font-medium text-white bg-[#047857] hover:bg:#[065F46] rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                            className={`px-4 py-2 text-xs font-medium text-white bg-[#047857] hover:bg-[#065F46] rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                               !user ? 'opacity-60 cursor-not-allowed' : ''
                             }`}
                           >
@@ -631,8 +631,7 @@ export default function App() {
             <button type="button" onClick={() => setActiveTab('fleet')} className="hover:text-[#111827]">
               Fleet Directory
             </button>
-            <button type="button" onClick={() => setActiveTab('host')} className="hover:text-[#]
-111827]">
+            <button type="button" onClick={() => setActiveTab('host')} className="hover:text-[#111827]">
               Host Onboarding
             </button>
             <button type="button" onClick={() => setActiveTab('blueprint')} className="hover:text-[#111827]">
@@ -733,8 +732,7 @@ function AuthModal({
         </div>
         <div className="p-6 space-y-4">
           {error && (
-            <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#]
-B91C1C]">
+            <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#B91C1C]">
               {error}
             </div>
           )}
@@ -742,8 +740,7 @@ B91C1C]">
             {mode === 'register' && (
               <>
                 <div>
-                  <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+                  <label className="block text-xs font-medium text-[#374151] mb-1">
                     Full Legal Name
                   </label>
                   <input
@@ -755,8 +752,7 @@ B91C1C]">
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+                    <label className="block text-xs font-medium text-[#374151] mb-1">
                       Phone Number
                     </label>
                     <input
@@ -768,8 +764,7 @@ B91C1C]">
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+                    <label className="block text-xs font-medium text-[#374151] mb-1">
                       Email Address
                     </label>
                     <input
@@ -782,8 +777,7 @@ B91C1C]">
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+                  <label className="block text-xs font-medium text-[#374151] mb-1">
                     Role
                   </label>
                   <select
@@ -797,8 +791,7 @@ B91C1C]">
               </>
             )}
             <div>
-              <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+              <label className="block text-xs font-medium text-[#374151] mb-1">
                 Phone Number
               </label>
               <input
@@ -810,8 +803,7 @@ B91C1C]">
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+              <label className="block text-xs font-medium text-[#374151] mb-1">
                 Password
               </label>
               <input
@@ -820,7 +812,7 @@ B91C1C]">
                 required
                 minLength={8}
                 placeholder="••••••••"
-                className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg font-mono-tabular focus:outline-none focus:border:#[047857]"
+                className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg font-mono-tabular focus:outline-none focus:border-[#047857]"
               />
             </div>
             <div className="flex items-center justify-between pt-2">
