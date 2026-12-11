@@ -1,8 +1,9 @@
+
 {
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://msafiri-rentals-api.onrender.com/api/:path*"
+      "destination": "https://msafiri-rentals.onrender.com/api/:path*"
     }
   ]
 }
