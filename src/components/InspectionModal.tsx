@@ -2,15 +2,17 @@ import { useState } from 'react';
 import { X, Camera, FileCheck2 } from 'lucide-react';
 import type { Booking } from '../types/marketplace';
 import { formatKes } from '../utils/format';
+import { apiRequest } from '../utils/api';
 
 interface InspectionModalProps {
   booking: Booking;
   stage: 'Pre-Trip' | 'Post-Trip';
+  csrfToken?: string | null;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }
 
-export function InspectionModal({ booking, stage, onClose, onSaved }: InspectionModalProps) {
+export function InspectionModal({ booking, stage, csrfToken, onClose, onSaved }: InspectionModalProps) {
   const initialOdo = booking.preInspection ? booking.preInspection.odometerKm + 240 : 64210;
   const [odometerKm, setOdometerKm] = useState<number>(initialOdo);
   const [fuelLevelPct, setFuelLevelPct] = useState<number>(
@@ -31,6 +33,9 @@ export function InspectionModal({ booking, stage, onClose, onSaved }: Inspection
       ? 'Clean exterior and interior. Spare wheel and jack verified.'
       : 'Returned clean in matching condition. No new scratches or dents.'
   );
+  const [damageReported, setDamageReported] = useState<boolean>(false);
+  const [damageCategory, setDamageCategory] = useState<string>('');
+  const [damageSeverity, setDamageSeverity] = useState<string>('');
   const [renterSignature, setRenterSignature] = useState(booking.renterName);
   const [hostSignature, setHostSignature] = useState('Host Fleet Agent');
   const [saving, setSaving] = useState(false);
@@ -50,9 +55,11 @@ export function InspectionModal({ booking, stage, onClose, onSaved }: Inspection
     setError(null);
     setSaving(true);
     try {
-      const res = await fetch(`/api/bookings/${booking.id}/inspections`, {
+      const headers: Record<string, string> = {};
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      const res = await apiRequest(`/api/bookings/${booking.id}/inspections`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           stage,
           odometerKm,
@@ -60,6 +67,9 @@ export function InspectionModal({ booking, stage, onClose, onSaved }: Inspection
           spareWheelOk,
           tireTreadOk,
           photosChecked,
+          damageReported,
+          damageCategory: damageReported ? damageCategory : undefined,
+          damageSeverity: damageReported ? damageSeverity : undefined,
           damageNotes,
           renterSignature,
           hostSignature,
@@ -190,8 +200,56 @@ export function InspectionModal({ booking, stage, onClose, onSaved }: Inspection
           </div>
 
           <div>
+            <label className="flex items-center gap-2 text-sm text-[#111827] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={damageReported}
+                onChange={(e) => setDamageReported(e.target.checked)}
+                className="accent-[#047857]"
+              />
+              Damage identified on this vehicle
+            </label>
+          </div>
+          {damageReported && (
+            <div className="space-y-3 pt-3 border-t border-[#E5E7EB]">
+              <div>
+                <label className="block text-xs font-medium text-[#374151] mb-1">
+                  Damage Category
+                </label>
+                <select
+                  value={damageCategory}
+                  onChange={(e) => setDamageCategory(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:border-[#047857]"
+                >
+                  <option value="">Select a category</option>
+                  <option value="bodywork">Bodywork</option>
+                  <option value="glass">Glass</option>
+                  <option value="interior">Interior</option>
+                  <option value="mechanical">Mechanical</option>
+                  <option value="tires">Tires</option>
+                  <option value="other">Other</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#374151] mb-1">
+                  Damage Severity
+                </label>
+                <select
+                  value={damageSeverity}
+                  onChange={(e) => setDamageSeverity(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:border-[#047857]"
+                >
+                  <option value="">Select a severity</option>
+                  <option value="minor">Minor</option>
+                  <option value="moderate">Moderate</option>
+                  <option value="severe">Severe</option>
+                </select>
+              </div>
+            </div>
+          )}
+          <div>
             <label className="block text-xs font-medium text-[#374151] mb-1">
-              Condition & Damage Notes (include word &quot;damage&quot; to hold deposit for dispute)
+              Condition & Damage Notes (optional)
             </label>
             <textarea
               rows={2}
@@ -230,11 +288,12 @@ export function InspectionModal({ booking, stage, onClose, onSaved }: Inspection
 
           {stage === 'Post-Trip' && booking.depositKes > 0 && (
             <p className="text-xs text-[#047857] bg-[#ECFDF5] border border-[#A7F3D0] rounded-lg px-3 py-2">
-              Submitting a clean Post-Trip inspection automatically releases the{' '}
+              Submitting a Post-Trip inspection records the handover condition. The{' '}
               <span className="font-mono-tabular font-semibold">
                 {formatKes(booking.depositKes)}
               </span>{' '}
-              M-Pesa security deposit back to the renter and settles host B2C payout.
+              security deposit remains pending pending administrative review; no deposit
+              is released or claimed here.
             </p>
           )}
 

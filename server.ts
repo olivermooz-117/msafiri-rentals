@@ -4,6 +4,7 @@ import session from 'express-session';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import cors from 'cors';
+import { randomBytes } from 'node:crypto';
 import { validateEncryptionKey } from './server/crypto.ts';
 import authRoutes from './server/auth.ts';
 import { runMigrations } from './server/migrate.ts';
@@ -11,16 +12,13 @@ import { query, withTransaction } from './server/db.ts';
 import { createRequire } from 'node:module';
 import {
   darajaConfigured,
-  darajaEnv,
-  getAccessToken,
   normalizeMsisdn,
   parseCallback,
-  mpesaReceiptFromCallback,
   stkPush,
   stkQuery,
-  type StkPushResult,
 } from './server/mpesa.ts';
 import {
+  AppError,
   errorHandler,
   notFound,
   requireAuth,
@@ -50,14 +48,15 @@ import {
   updateVehicleAvailability,
   createBooking,
   getBookingsByUser,
+  getBookingsByHost,
+  getVehiclesByHost,
+  getAllBookings,
   getBookingById,
-  createTransaction,
-  getTransactionByCheckoutRequestId,
-  updateTransactionStatus,
   getSettings,
   updateSettings,
   createTelemetryEvent,
   getTelemetryEvents,
+  getTelemetryEventsByHost,
   createAuditLog,
   getAuditLogs,
   closeDb,
@@ -65,7 +64,6 @@ import {
   type User,
   type Booking,
   type KycSubmission,
-  type MpesaTransaction,
   type Vehicle,
   type City,
   type HireMode,
@@ -73,6 +71,7 @@ import {
   type GpsTelemetryEvent,
   type PlatformSettings,
 } from './server/store.ts';
+import { seedDemoDatabase } from './server/demoSeed.ts';
 import {
   kycSubmissionSchema,
   kycDecisionSchema,
@@ -85,18 +84,65 @@ import {
   gpsTelemetrySchema,
 } from './server/validation.ts';
 
-function enumerateDateRange(startDate: string, endDate: string): string[] {
-  const start = new Date(`${startDate}T00:00:00Z`);
-  const end = new Date(`${endDate}T00:00:00Z`);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) {
-    return [];
+const MAX_RENTAL_DAYS = 90;
+
+function parseDateOnly(value: string): Date | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+
+  const date = new Date(`${value}T00:00:00.000Z`);
+
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.toISOString().slice(0, 10) !== value
+  ) {
+    return null;
   }
+
+  return date;
+}
+
+function todayInNairobi(): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Africa/Nairobi',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function getRentalDays(startDate: string, endDate: string): number | null {
+  const start = parseDateOnly(startDate);
+  const end = parseDateOnly(endDate);
+
+  if (!start || !end || end < start) return null;
+
+  const difference = Math.round(
+    (end.getTime() - start.getTime()) / 86400000
+  );
+
+  return Math.max(1, difference);
+}
+
+/**
+ * Occupied dates use the same convention as pricing:
+ * start date inclusive, return date exclusive.
+ * A same-day booking occupies that one calendar day.
+ */
+function enumerateOccupiedDates(startDate: string, days: number): string[] {
+  const start = parseDateOnly(startDate);
+  if (!start || days < 1 || days > MAX_RENTAL_DAYS) return [];
+
   const dates: string[] = [];
   const cursor = new Date(start);
-  while (cursor <= end && dates.length < 90) {
+
+  for (let i = 0; i < days; i++) {
     dates.push(cursor.toISOString().slice(0, 10));
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
+
   return dates;
 }
 
@@ -121,11 +167,68 @@ const SESSION_SECRET = process.env.SESSION_SECRET;
 if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
   throw new Error('SESSION_SECRET must be set and at least 32 characters long.');
 }
-const DATABASE_URL = process.env.DATABASE_URL;
+const DEMO_MODE = process.env.DEMO_MODE === 'true';
+const DEMO_DATABASE_URL = process.env.DEMO_DATABASE_URL;
+if (DEMO_MODE && !DEMO_DATABASE_URL) {
+  throw new Error('DEMO_MODE=true requires a dedicated DEMO_DATABASE_URL (do not fall back to the production database).');
+}
+
+function postgresDatabaseIdentity(connectionString: string, variableName: string): string {
+  let parsed: URL;
+
+  try {
+    parsed = new URL(connectionString);
+  } catch {
+    throw new Error(`${variableName} must be a valid PostgreSQL URL when DEMO_MODE=true.`);
+  }
+
+  if (
+    parsed.protocol !== 'postgres:' &&
+    parsed.protocol !== 'postgresql:'
+  ) {
+    throw new Error(`${variableName} must use the postgres:// or postgresql:// protocol.`);
+  }
+
+  const databaseName = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+
+  if (!parsed.hostname || !databaseName) {
+    throw new Error(`${variableName} must identify a PostgreSQL host and database.`);
+  }
+
+  return `${parsed.hostname.toLowerCase()}:${parsed.port || '5432'}/${databaseName}`;
+}
+
+if (DEMO_MODE && process.env.DATABASE_URL && DEMO_DATABASE_URL) {
+  const productionIdentity = postgresDatabaseIdentity(
+    process.env.DATABASE_URL,
+    'DATABASE_URL'
+  );
+  const demoIdentity = postgresDatabaseIdentity(
+    DEMO_DATABASE_URL,
+    'DEMO_DATABASE_URL'
+  );
+
+  if (productionIdentity === demoIdentity) {
+    throw new Error(
+      'DEMO_MODE=true requires DEMO_DATABASE_URL to identify a different PostgreSQL database from DATABASE_URL.'
+    );
+  }
+}
+
+// In demonstration mode the application runs exclusively against a dedicated
+// demo database so demo data never touches production data. Override the
+// connection string before the pool is created so every store query targets
+// the demo database only.
+const DATABASE_URL = DEMO_MODE ? DEMO_DATABASE_URL : process.env.DATABASE_URL;
+if (DEMO_MODE) {
+  process.env.DATABASE_URL = DATABASE_URL;
+}
 const usePostgres = Boolean(DATABASE_URL);
 if (usePostgres) {
   validateEncryptionKey();
 }
+
+const isDemo = DEMO_MODE;
 
 const app = express();
 app.set('trust proxy', 1);
@@ -385,6 +488,14 @@ app.get(
   })
 );
 
+app.get(
+  '/api/host/bookings',
+  requireHost,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    res.json(await getBookingsByHost(req.session.userId!));
+  })
+);
+
 app.post(
   '/api/bookings',
   requireAuth,
@@ -412,15 +523,58 @@ app.post(
       return;
     }
 
-    const requestedDates = enumerateDateRange(startDate, endDate);
-    if (requestedDates.length === 0) {
-      res.status(400).json({ error: 'End date must be on or after start date.' });
+    const days = getRentalDays(startDate, endDate);
+
+    if (days === null) {
+      res.status(400).json({
+        error: 'Enter valid dates and ensure the return date is not before pickup.',
+      });
       return;
     }
-    if (requestedDates.length > 90) {
-      res.status(400).json({ error: 'Rental period cannot exceed 90 days.' });
+
+    if (startDate < todayInNairobi()) {
+      res.status(400).json({
+        error: 'Bookings cannot start in the past.',
+      });
       return;
     }
+
+    if (days > MAX_RENTAL_DAYS) {
+      res.status(400).json({
+        error: `Rental period cannot exceed ${MAX_RENTAL_DAYS} days.`,
+      });
+      return;
+    }
+
+    const requestedDates = enumerateOccupiedDates(startDate, days);
+
+    if (requestedDates.length !== days) {
+      res.status(400).json({ error: 'Unable to validate the requested dates.' });
+      return;
+    }
+
+    // Validate both selected hubs against their actual cities.
+    const hubs = await getHubs();
+    const pickupHubRecord = hubs.find(
+      (hub) => hub.name === pickupHub && hub.city === vehicle.city
+    );
+    const dropoffHubRecord = hubs.find(
+      (hub) => hub.name === dropoffHub && hub.city === dropoffCity
+    );
+
+    if (!pickupHubRecord || !dropoffHubRecord) {
+      res.status(400).json({
+        error: 'Select valid pickup and drop-off hubs for the selected cities.',
+      });
+      return;
+    }
+
+    // The same physical hub is charged once; distinct handover hubs
+    // each contribute their configured delivery fee.
+    const deliveryFeeKes =
+      pickupHubRecord.id === dropoffHubRecord.id
+        ? pickupHubRecord.deliveryFeeKes
+        : pickupHubRecord.deliveryFeeKes + dropoffHubRecord.deliveryFeeKes;
 
     // Host-blocked / maintenance dates.
     const blockedConflict = await queryOne<{ blocked_date: string }>(
@@ -447,6 +601,12 @@ app.post(
         res.status(404).json({ error: 'KYC record not found.' });
         return;
       }
+      if (kyc.userId !== req.session.userId) {
+        res.status(403).json({
+          error: 'You can only use your own KYC verification.',
+        });
+        return;
+      }
       if (kyc.status !== 'verified') {
         res.status(422).json({ error: 'Self-Drive requires a Verified KYC record.' });
         return;
@@ -462,7 +622,6 @@ app.post(
     }
 
     // Server-side pricing (frontend totals are never trusted).
-    const days = Math.max(1, requestedDates.length - 1 || 1);
     const discountMultiplier = days >= 7 ? 1 - vehicle.weeklyDiscountPct / 100 : 1;
     const baseSubtotalKes = Math.round(days * vehicle.dailyRateKes * discountMultiplier);
     const chauffeurFeeKes = hireMode === 'Chauffeur-Driven' ? days * vehicle.chauffeurDailyKes : 0;
@@ -472,7 +631,14 @@ app.post(
     const depositKes = hireMode === 'Airport Transfer' ? 0 : vehicle.securityDepositKes;
     const rentalGross = baseSubtotalKes + chauffeurFeeKes + relocationFeeKes;
     const platformCommissionKes = Math.round(rentalGross * (settings.commissionPct / 100));
-    const totalChargedKes = rentalGross + depositKes;
+    const totalChargedKes = rentalGross + deliveryFeeKes + depositKes;
+
+    const authenticatedRenter = await getUserById(req.session.userId!);
+
+    if (!authenticatedRenter) {
+      res.status(401).json({ error: 'Authenticated renter account not found.' });
+      return;
+    }
 
     let booking;
     try {
@@ -480,8 +646,8 @@ app.post(
         {
           vehicleId,
           renterId: req.session.userId!,
-          renterName,
-          renterPhone,
+          renterName: authenticatedRenter.fullName,
+          renterPhone: authenticatedRenter.phone,
           kycId: hireMode === 'Self-Drive' ? kycId : undefined,
           pickupHub,
           dropoffCity,
@@ -494,6 +660,7 @@ app.post(
           days,
           baseSubtotalKes,
           chauffeurFeeKes,
+          deliveryFeeKes,
           relocationFeeKes,
           depositKes,
           platformCommissionKes,
@@ -527,6 +694,7 @@ function queryOne<T = unknown>(sql: string, params: unknown[] = []): Promise<T |
   })();
 }
 
+
 // ---------- M-Pesa STK push ----------
 app.post(
   '/api/mpesa/stk-push',
@@ -535,85 +703,389 @@ app.post(
   validationMiddleware(mpesaStkPushSchema),
   asyncHandler(async (req: AuthenticatedRequest, res) => {
     const { bookingId, phone, channel } = req.body as {
-      bookingId: string; phone?: string; channel: 'M-Pesa Express' | 'International Card';
+      bookingId: string;
+      phone?: string;
+      channel: 'M-Pesa Express' | 'International Card';
     };
+
+    if (channel !== 'M-Pesa Express') {
+      res.status(400).json({
+        error: 'International card payments are not implemented yet.',
+      });
+      return;
+    }
+
+    if (!darajaConfigured()) {
+      res.status(503).json({
+        error: 'M-Pesa payments are not currently configured.',
+      });
+      return;
+    }
+
+    const booking = await getBookingById(bookingId);
+
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+
+    const owner = await queryOne<{ renter_id: string }>(
+      'SELECT renter_id FROM bookings WHERE id = $1',
+      [booking.id]
+    );
+
+    if (!owner || owner.renter_id !== req.session.userId) {
+      res.status(403).json({ error: 'Not your booking.' });
+      return;
+    }
+
+    if (booking.status !== 'awaiting_payment') {
+      res.status(400).json({
+        error: 'Booking is not awaiting payment.',
+      });
+      return;
+    }
+
+    const normalizedPhone = normalizeMsisdn(
+      phone ?? booking.renterPhone
+    );
+
+    if (!/^2547\d{8}$/.test(normalizedPhone)) {
+      res.status(400).json({
+        error: 'Enter a valid Kenyan mobile number.',
+      });
+      return;
+    }
+
+    const amountKes = booking.totalChargedKes;
+
+    // Reserve one payment attempt per booking before contacting Safaricom.
+    // The database transaction prevents simultaneous STK requests.
+    let paymentIntentId: string;
+
+    try {
+      paymentIntentId = await withTransaction(async (client) => {
+        const lockedBooking = await client.query(
+          `SELECT id, status
+           FROM bookings
+           WHERE id = $1
+           FOR UPDATE`,
+          [booking.id]
+        );
+
+        if (
+          !lockedBooking.rows.length ||
+          lockedBooking.rows[0].status !== 'awaiting_payment'
+        ) {
+          throw new Error('BOOKING_NOT_PAYABLE');
+        }
+
+        const existing = await client.query(
+          `SELECT id
+           FROM mpesa_transactions
+           WHERE booking_id = $1
+             AND status = 'pending_stk'
+           LIMIT 1`,
+          [booking.id]
+        );
+
+        if (existing.rows.length > 0) {
+          throw new Error('PAYMENT_ALREADY_PENDING');
+        }
+
+        const inserted = await client.query(
+          `INSERT INTO mpesa_transactions
+            (booking_id, msisdn, amount_kes, channel, tx_type,
+             checkout_request_id, status)
+           VALUES ($1, $2, $3, 'M-Pesa Express', 'Booking Payment',
+                   NULL, 'pending_stk')
+           RETURNING id`,
+          [booking.id, normalizedPhone, amountKes]
+        );
+
+        return inserted.rows[0].id as string;
+      });
+    } catch (error) {
+      if (error instanceof Error &&
+          error.message === 'PAYMENT_ALREADY_PENDING') {
+        res.status(409).json({
+          error: 'A payment attempt is already pending for this booking. Do not send another STK push.',
+        });
+        return;
+      }
+
+      if (error instanceof Error &&
+          error.message === 'BOOKING_NOT_PAYABLE') {
+        res.status(409).json({
+          error: 'This booking is no longer available for payment.',
+        });
+        return;
+      }
+
+      throw error;
+    }
+
+    let checkoutRequestId: string | null = null;
+    let merchantRequestId: string | null = null;
+    let darajaResult: any = null;
+
+    if (isDemo) {
+      // Demonstration mode: do not call Safaricom. Simulate an accepted STK push
+      // with a deterministic checkout request id so the renter can then complete
+      // a simulated payment via /api/mpesa/demo/complete-payment.
+      checkoutRequestId = `ws_CO_demo_${booking.id}`;
+      merchantRequestId = `ws_MR_demo_${booking.id}`;
+      darajaResult = {
+        MerchantRequestID: merchantRequestId,
+        CheckoutRequestID: checkoutRequestId,
+        ResponseCode: '0',
+        ResponseDescription: 'Demo: STK push accepted (simulated).',
+      };
+      await query(
+        `UPDATE mpesa_transactions
+         SET merchant_request_id = $1, checkout_request_id = $2,
+             result_desc = $3, updated_at = NOW()
+         WHERE id = $4 AND status = 'pending_stk'`,
+        [merchantRequestId, checkoutRequestId, darajaResult.ResponseDescription, paymentIntentId]
+      );
+    } else {
+      let result;
+      try {
+        result = await stkPush({
+          phone: normalizedPhone,
+          amountKes,
+          accountReference: booking.agreementCode,
+          transactionDesc: `Msafiri booking ${booking.agreementCode}`,
+        });
+      } catch (error) {
+        // A network failure can happen after Safaricom accepted the request.
+        // Do not mark the attempt failed or allow an immediate duplicate charge.
+        await query(
+          `UPDATE mpesa_transactions
+           SET result_desc = $1, updated_at = NOW()
+           WHERE id = $2 AND status = 'pending_stk'`,
+          [
+            'STK initiation outcome is unknown. Manual reconciliation is required before retrying.',
+            paymentIntentId,
+          ]
+        );
+
+        console.error('M-Pesa STK initiation could not be confirmed.');
+
+        res.status(502).json({
+          error: 'We could not confirm the STK request outcome. Do not retry yet; the payment attempt requires reconciliation.',
+        });
+        return;
+      }
+
+      darajaResult = result;
+      checkoutRequestId = result.checkoutRequestId;
+      merchantRequestId = result.merchantRequestId;
+
+      const saved = await query(
+        `UPDATE mpesa_transactions
+         SET merchant_request_id = $1,
+             checkout_request_id = $2,
+             result_desc = $3,
+             updated_at = NOW()
+         WHERE id = $4
+           AND status = 'pending_stk'
+         RETURNING id`,
+        [
+          result.merchantRequestId,
+          result.checkoutRequestId,
+          result.responseDescription,
+          paymentIntentId,
+        ]
+      );
+
+      if (!saved.length) {
+        console.error('Could not persist Safaricom payment identifiers.');
+
+        res.status(500).json({
+          error: 'Safaricom accepted the payment request, but its identifiers could not be saved. Contact support before retrying.',
+        });
+        return;
+      }
+    }
+
+    const bookingPayload = await getBookingById(booking.id);
+    res.status(202).json({
+      booking: bookingPayload ?? booking,
+      bookingId: booking.id,
+      paymentTransactionId: paymentIntentId,
+      checkoutRequestId,
+      merchantRequestId,
+      darajaConfigured: isDemo ? true : darajaConfigured(),
+      demoSimulated: isDemo,
+      darajaResult: isDemo ? undefined : darajaResult,
+      message: isDemo
+        ? 'Demo: STK push accepted (simulated). Complete the payment using the demo payment buttons.'
+        : 'STK push accepted. The booking remains awaiting payment until Safaricom status verification succeeds.',
+    });
+  })
+);
+
+// ---------- Demo: simulated payment completion ----------
+app.post(
+  '/api/mpesa/demo/complete-payment',
+  requireAuth,
+  requireCsrf,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (!isDemo) {
+      res.status(404).json({ error: 'Not available outside demonstration mode.' });
+      return;
+    }
+    const { bookingId, outcome } = req.body as {
+      bookingId: string;
+      outcome: 'success' | 'failure';
+    };
+    if (outcome !== 'success' && outcome !== 'failure') {
+      res.status(400).json({ error: 'outcome must be "success" or "failure".' });
+      return;
+    }
+
     const booking = await getBookingById(bookingId);
     if (!booking) {
       res.status(404).json({ error: 'Booking not found.' });
       return;
     }
-    const user = await getUserById(req.session.userId!);
-    if (booking.renterPhone !== (user?.phone ?? '')) {
+    if (booking.renterId !== req.session.userId) {
       res.status(403).json({ error: 'Not your booking.' });
       return;
     }
     if (booking.status !== 'awaiting_payment') {
-      res.status(400).json({ error: 'Booking is not awaiting payment.' });
+      res.status(409).json({ error: 'This booking is not awaiting payment.' });
       return;
     }
 
-    const normalizedPhone = normalizeMsisdn(phone ?? booking.renterPhone);
-    if (normalizedPhone.length < 12 && channel !== 'International Card') {
-      res.status(400).json({ error: 'Enter a valid Kenyan Safaricom number.' });
+    const tx = await queryOne<{ id: string; status: string }>(
+      `SELECT id, status FROM mpesa_transactions
+       WHERE booking_id = $1 AND tx_type = 'Booking Payment'
+       ORDER BY created_at DESC LIMIT 1`,
+      [bookingId]
+    );
+    if (!tx) {
+      res.status(404).json({ error: 'No pending payment attempt found for this booking.' });
+      return;
+    }
+    if (tx.status !== 'pending_stk') {
+      res.status(409).json({ error: `Payment already ${tx.status}. Duplicate completion is not allowed.` });
       return;
     }
 
-    // Server-side amount validation: the amount pushed must equal the
-    // booking's server-computed total. Frontend totals are never trusted.
-    const pushAmount = booking.totalChargedKes;
-    const txChannel = channel ?? 'M-Pesa Express';
-    const checkoutRequestId = `ws_CO_${Date.now()}_${Math.floor(100 + Math.random() * 900)}`;
+    const receiptNumber = outcome === 'success' ? `DEMO-${randomBytes(6).toString('hex').toUpperCase()}` : null;
 
-    const rentalTx = await createTransaction({
-      bookingId: booking.id,
-      phone: normalizedPhone,
-      amountKes: pushAmount - booking.depositKes,
-      channel: txChannel,
-      txType: 'Booking Payment',
-      checkoutRequestId,
-    });
-
-    let depositTx: MpesaTransaction | undefined;
-    if (booking.depositKes > 0) {
-      depositTx = await createTransaction({
-        bookingId: booking.id,
-        phone: normalizedPhone,
-        amountKes: booking.depositKes,
-        channel: txChannel,
-        txType: 'Security Deposit Escrow',
-        checkoutRequestId: `${checkoutRequestId}_DEP`,
-      });
-    }
-
-    let darajaResult: StkPushResult | null = null;
-    let darajaError: string | null = null;
-    if (darajaConfigured()) {
-      try {
-        darajaResult = await stkPush({
-          phone: normalizedPhone,
-          amountKes: pushAmount,
-          checkoutRequestId,
-          accountReference: booking.agreementCode,
-          transactionDesc: `Msafiri booking ${booking.agreementCode}`,
-        });
-      } catch (err) {
-        darajaError = err instanceof Error ? err.message : 'Daraja STK push failed.';
+    await withTransaction(async (client) => {
+      await client.query(
+        `UPDATE mpesa_transactions
+          SET status = $1, mpesa_receipt_number = $2,
+              result_desc = $3, updated_at = NOW()
+          WHERE id = $4`,
+        [
+          outcome === 'success' ? 'settled' : 'failed',
+          receiptNumber,
+          outcome === 'success' ? 'Demo: simulated payment settled.' : 'Demo: simulated payment failed.',
+          tx.id,
+        ]
+      );
+      if (outcome === 'success') {
+        await client.query(
+          `UPDATE bookings SET status = 'confirmed', deposit_status = 'pending' WHERE id = $1`,
+          [bookingId]
+        );
       }
-    } else {
-      darajaError =
-        'Daraja credentials not configured. Transaction recorded as pending; configure DARAJA_* env vars to send the live STK push.';
-    }
-
-    res.json({
-      bookingId: booking.id,
-      checkoutRequestId,
-      darajaConfigured: darajaConfigured(),
-      darajaResult,
-      darajaError,
-      rentalTransaction: rentalTx,
-      depositTransaction: depositTx,
-      message: 'STK Push initiated. Awaiting Safaricom callback confirmation.',
     });
+
+    const updated = await getBookingById(bookingId);
+    res.json({
+      booking: updated ?? booking,
+      outcome,
+      receiptNumber,
+      message: outcome === 'success'
+        ? 'Demo: payment simulated as successful. Booking is now confirmed.'
+        : 'Demo: payment simulated as failed. Booking remains awaiting payment.',
+    });
+  })
+);
+
+// ---------- Demo: admin view of all bookings ----------
+app.get(
+  '/api/admin/bookings',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    if (!isDemo) {
+      res.status(404).json({ error: 'Not available outside demonstration mode.' });
+      return;
+    }
+    const bookings = await getAllBookings();
+    res.json(bookings);
+  })
+);
+
+// ---------- Demo: host's own vehicles ----------
+app.get(
+  '/api/host/vehicles',
+  requireAuth,
+  requireHost,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (!isDemo) {
+      res.status(404).json({ error: 'Not available outside demonstration mode.' });
+      return;
+    }
+    const vehicles = await getVehiclesByHost(req.session.userId!);
+    res.json(vehicles);
+  })
+);
+
+// ---------- Demo: public demo-mode status ----------
+app.get(
+  '/api/demo/status',
+  asyncHandler(async (_req, res) => {
+    res.json({ demoMode: isDemo });
+  })
+);
+
+// ---------- Demo: simulated telemetry event ----------
+app.post(
+  '/api/demo/telemetry',
+  requireAuth,
+  requireCsrf,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (!isDemo) {
+      res.status(404).json({ error: 'Not available outside demonstration mode.' });
+      return;
+    }
+    const { vehicleId } = req.body as { vehicleId?: string };
+    if (!vehicleId) {
+      res.status(400).json({ error: 'vehicleId is required.' });
+      return;
+    }
+    // Demonstration telemetry may only be triggered by a super administrator.
+    if (req.session.role !== 'super_admin') {
+      res.status(403).json({ error: 'Only a super administrator can simulate telemetry.' });
+      return;
+    }
+    const vehicle = await getVehicleById(vehicleId);
+    if (!vehicle) {
+      res.status(400).json({ error: 'Unknown vehicle ID.' });
+      return;
+    }
+    const event = await createTelemetryEvent({
+      vehicleId,
+      lat: -1.286389 + Math.random() * 0.01,
+      lng: 36.817223 + Math.random() * 0.01,
+      speedKmh: 25 + Math.round(Math.random() * 50),
+      geofenceStatus: 'Inside Corridor',
+    });
+    await createAuditLog({
+      action: 'demo.telemetry_simulated',
+      targetType: 'vehicle',
+      targetId: vehicleId,
+      details: `speed=${event.speedKmh}km/h geofence=${event.geofenceStatus}`,
+    });
+    res.status(201).json({ id: event.id, receivedAt: event.timestamp });
   })
 );
 
@@ -629,9 +1101,23 @@ app.post(
       res.status(404).json({ error: 'Booking not found.' });
       return;
     }
-    const user = await getUserById(req.session.userId!);
-    if (booking.renterPhone !== (user?.phone ?? '')) {
-      res.status(403).json({ error: 'Not your booking.' });
+    const access = await queryOne<{
+      renter_id: string | null;
+      host_id: string;
+    }>(
+      `SELECT b.renter_id, v.host_id
+       FROM bookings b
+       JOIN vehicles v ON v.id = b.vehicle_id
+       WHERE b.id = $1`,
+      [booking.id]
+    );
+
+    const isRenterOwner = access?.renter_id === req.session.userId;
+    const isVehicleHost = req.session.role === 'host' && access?.host_id === req.session.userId;
+    const isAdmin = req.session.role === 'super_admin';
+
+    if (!access || (!isRenterOwner && !isVehicleHost && !isAdmin)) {
+      res.status(403).json({ error: 'You are not authorized to inspect this booking.' });
       return;
     }
 
@@ -642,27 +1128,93 @@ app.post(
       spareWheelOk: boolean;
       tireTreadOk: boolean;
       photosChecked: InspectionChecklist['photosChecked'];
+      damageReported: boolean;
+      damageCategory?: string;
+      damageSeverity?: string;
       damageNotes: string;
       renterSignature: string;
       hostSignature: string;
     };
 
+    const stageDb = payload.stage === 'Pre-Trip' ? 'pre_trip' : 'post_trip';
+
     await withTransaction(async (client) => {
+      // Lock the booking row to serialize concurrent inspection submissions.
+      const lockedBooking = await client.query(
+        `SELECT * FROM bookings WHERE id = $1 FOR UPDATE`,
+        [booking.id]
+      );
+      if (!lockedBooking.rows.length) {
+        throw new AppError('Booking not found.', 404);
+      }
+      const currentBooking = lockedBooking.rows[0];
+
+      // Each stage may only be submitted once.
+      const existing = await client.query<{ id: string }>(
+        `SELECT id FROM inspection_checklists WHERE booking_id = $1 AND stage = $2`,
+        [booking.id, stageDb]
+      );
+      if (existing.rows.length > 0) {
+        throw new AppError(
+          `A ${payload.stage} inspection has already been submitted for this booking.`,
+          409
+        );
+      }
+
+      // Prerequisite checks.
+      if (stageDb === 'pre_trip') {
+        if (currentBooking.status !== 'confirmed') {
+          throw new AppError('A pre-trip inspection requires a confirmed booking.', 422);
+        }
+      } else {
+        // post_trip: must be active_trip and have a pre_trip inspection.
+        if (currentBooking.status !== 'active_trip') {
+          throw new AppError(
+            'A post-trip inspection requires an active trip (complete pre-trip inspection first).',
+            422
+          );
+        }
+        const preTrip = await client.query<{ id: string }>(
+          `SELECT id FROM inspection_checklists WHERE booking_id = $1 AND stage = 'pre_trip'`,
+          [booking.id]
+        );
+        if (preTrip.rows.length === 0) {
+          throw new AppError('A post-trip inspection requires a prior pre-trip inspection record.', 422);
+        }
+      }
+
+      const damageReported = Boolean(payload.damageReported);
+      const damageCategory = payload.damageCategory ?? null;
+      const damageSeverity = payload.damageSeverity ?? null;
+      const damageNotes = payload.damageNotes.trim();
+
       await client.query(
         `INSERT INTO inspection_checklists
           (booking_id, stage, odometer_km, fuel_level_pct, spare_wheel_ok, tire_tread_ok,
-           photo_urls, damage_notes, renter_signature, host_signature)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+           photo_urls, damage_notes, damage_reported, damage_category, damage_severity,
+           renter_signature, host_signature)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
         [
-          booking.id, payload.stage, payload.odometerKm, payload.fuelLevelPct,
+          booking.id, stageDb, payload.odometerKm, payload.fuelLevelPct,
           payload.spareWheelOk, payload.tireTreadOk, JSON.stringify(payload.photosChecked),
-          payload.damageNotes.trim(), payload.renterSignature.trim(), payload.hostSignature.trim(),
+          damageNotes, damageReported, damageCategory, damageSeverity,
+          payload.renterSignature.trim(), payload.hostSignature.trim(),
         ]
       );
 
-      const hasClaim = payload.damageNotes.toLowerCase().includes('damage');
-      const newStatus = payload.stage === 'Pre-Trip' ? 'Active Trip' : hasClaim ? 'Disputed' : 'Completed';
-      const newDeposit = payload.stage === 'Pre-Trip' ? booking.depositStatus : hasClaim ? 'claimed' : 'released';
+      let newStatus: string;
+      let newDeposit: string;
+
+      if (stageDb === 'pre_trip') {
+        // F2: canonical database status value.
+        newStatus = 'active_trip';
+        newDeposit = currentBooking.deposit_status;
+      } else {
+        // F4: deposit stays pending regardless of damage. Damage text alone never triggers a
+        // dispute; only an explicitly reported damageRecord transitions to disputed.
+        newDeposit = 'pending';
+        newStatus = damageReported ? 'disputed' : 'completed';
+      }
 
       await client.query(
         'UPDATE bookings SET status = $1, deposit_status = $2 WHERE id = $3',
@@ -696,69 +1248,246 @@ app.get(
   })
 );
 
+
 // ---------- M-Pesa callback (Safaricom Daraja webhook) ----------
-// No session auth: this is invoked by Safaricom. Idempotency is enforced by
-// checking the transaction's current status so duplicate/delayed callbacks
-// cannot double-credit or double-confirm a booking.
+//
+// This endpoint is publicly reachable because Safaricom calls it.
+// The callback body is NOT treated as proof of payment.
+// Every successful settlement requires an independent authenticated
+// STK Query response from Safaricom.
+
 app.post(
   '/api/mpesa/callback',
   asyncHandler(async (req, res) => {
-    const cb = parseCallback(req.body);
-    const checkoutRequestID = cb.CheckoutRequestID;
-    if (!checkoutRequestID) {
-      res.status(400).json({ error: 'Missing CheckoutRequestID.' });
+    const callback = parseCallback(req.body);
+
+    const checkoutRequestId = callback.CheckoutRequestID;
+    const merchantRequestId = callback.MerchantRequestID;
+
+    if (!checkoutRequestId || !merchantRequestId) {
+      res.status(400).json({
+        error: 'Missing Safaricom payment identifiers.',
+      });
       return;
     }
 
-    const tx = await getTransactionByCheckoutRequestId(checkoutRequestID);
-    if (!tx) {
-      res.status(404).json({ error: 'Transaction not found.' });
+    const transaction = await queryOne<{
+      id: string;
+      booking_id: string;
+      amount_kes: number;
+      merchant_request_id: string | null;
+      checkout_request_id: string | null;
+      status: string;
+    }>(
+      `SELECT id, booking_id, amount_kes, merchant_request_id,
+              checkout_request_id, status
+       FROM mpesa_transactions
+       WHERE checkout_request_id = $1`,
+      [checkoutRequestId]
+    );
+
+    if (!transaction) {
+      // The STK response may not yet have been persisted.
+      // Return a retryable response rather than accepting an unknown payment.
+      res.status(503).json({
+        error: 'Payment identifiers are not yet available. Retry callback processing.',
+      });
       return;
     }
 
-    // Idempotency: already processed callbacks are acknowledged but not reapplied.
-    if (tx.status !== 'pending_stk') {
-      res.json({ received: true, duplicate: true, status: tx.status });
+    if (
+      transaction.checkout_request_id !== checkoutRequestId ||
+      transaction.merchant_request_id !== merchantRequestId
+    ) {
+      res.status(403).json({
+        error: 'Payment identifiers do not match the recorded transaction.',
+      });
       return;
     }
 
-    const resultCode = cb.ResultCode;
-    const success = resultCode === 0;
-    const receipt = mpesaReceiptFromCallback(cb);
+    if (transaction.status !== 'pending_stk') {
+      res.json({
+        received: true,
+        duplicate: true,
+        status: transaction.status,
+      });
+      return;
+    }
 
-    await withTransaction(async (client) => {
+    let verification;
+
+    try {
+      verification = await stkQuery(checkoutRequestId);
+    } catch {
+      // If Safaricom cannot independently verify the payment,
+      // keep it pending. Never settle based only on the callback.
+      res.status(503).json({
+        error: 'Safaricom payment verification is temporarily unavailable. Payment remains pending.',
+      });
+      return;
+    }
+
+    if (
+      verification.checkoutRequestId !== checkoutRequestId ||
+      verification.merchantRequestId !== transaction.merchant_request_id
+    ) {
+      res.status(403).json({
+        error: 'Independent Safaricom verification did not match the transaction.',
+      });
+      return;
+    }
+
+    const resultCode = verification.resultCode;
+
+    // Only known terminal failure results are marked failed.
+    // Unknown or pending results remain pending for reconciliation.
+    if (resultCode !== '0') {
+      const terminalFailureCodes = new Set([
+        '1',
+        '1032',
+        '1037',
+        '2001',
+      ]);
+
+      if (!terminalFailureCodes.has(resultCode)) {
+        res.status(202).json({
+          received: true,
+          verified: false,
+          status: 'pending',
+          resultCode,
+        });
+        return;
+      }
+
+      await query(
+        `UPDATE mpesa_transactions
+         SET status = 'failed',
+             result_code = $1,
+             result_desc = $2,
+             updated_at = NOW()
+         WHERE id = $3
+           AND status = 'pending_stk'`,
+        [Number(resultCode), verification.resultDescription, transaction.id]
+      );
+
+      res.json({
+        received: true,
+        success: false,
+        status: 'failed',
+        resultCode,
+      });
+      return;
+    }
+
+    const settlement = await withTransaction(async (client) => {
+      const lockedTransaction = await client.query(
+        `SELECT *
+         FROM mpesa_transactions
+         WHERE id = $1
+         FOR UPDATE`,
+        [transaction.id]
+      );
+
+      if (!lockedTransaction.rows.length) {
+        return { confirmed: false, duplicate: true, reason: 'transaction_missing' };
+      }
+
+      const tx = lockedTransaction.rows[0];
+
+      if (tx.status !== 'pending_stk') {
+        return { confirmed: false, duplicate: true, reason: 'already_processed' };
+      }
+
+      const lockedBooking = await client.query(
+        `SELECT *
+         FROM bookings
+         WHERE id = $1
+         FOR UPDATE`,
+        [tx.booking_id]
+      );
+
+      if (!lockedBooking.rows.length) {
+        throw new Error('PAYMENT_BOOKING_NOT_FOUND');
+      }
+
+      const booking = lockedBooking.rows[0];
+
+      // Safaricom independently verified this checkout as successful.
+      // Record receipt of funds even if the booking has since changed state.
       await client.query(
         `UPDATE mpesa_transactions
-         SET status = $1, mpesa_receipt_number = COALESCE($2, mpesa_receipt_number),
-             result_code = COALESCE($3, result_code), result_desc = COALESCE($4, result_desc),
+         SET status = 'settled',
+             result_code = 0,
+             result_desc = $1,
              updated_at = NOW()
-         WHERE checkout_request_id = $5`,
-        [success ? 'settled' : 'failed', receipt, resultCode, cb.ResultDesc, checkoutRequestID]
+         WHERE id = $2`,
+        [verification.resultDescription, tx.id]
+      );
+
+      const amountMatches =
+        Number(tx.amount_kes) === Number(booking.total_charged_kes);
+
+      if (!amountMatches || booking.status !== 'awaiting_payment') {
+        await client.query(
+          `INSERT INTO audit_logs
+            (action, target_type, target_id, details)
+           VALUES ($1, $2, $3, $4)`,
+          [
+            'mpesa.payment.manual_reconciliation_required',
+            'booking',
+            booking.id,
+            !amountMatches
+              ? 'Verified payment amount does not match booking total.'
+              : 'Verified payment arrived after booking state changed.',
+          ]
+        );
+
+        return {
+          confirmed: false,
+          duplicate: false,
+          reason: !amountMatches ? 'amount_mismatch' : 'booking_state_changed',
+        };
+      }
+
+      // Do not label this deposit as escrow-held.
+      // No independently verified escrow custody integration exists yet.
+      await client.query(
+        `UPDATE bookings
+         SET status = 'confirmed',
+             deposit_status = CASE
+               WHEN security_deposit_kes > 0 THEN 'pending'
+               ELSE 'released'
+             END
+         WHERE id = $1`,
+        [booking.id]
       );
 
       await client.query(
-        `INSERT INTO audit_logs (action, actor_id, actor_role, target_type, target_id, details)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
-        [success ? 'mpesa.payment.settled' : 'mpesa.payment.failed', undefined, undefined, 'mpesa_transaction', tx.id, cb.ResultDesc]
+        `INSERT INTO audit_logs
+          (action, target_type, target_id, details)
+         VALUES ($1, $2, $3, $4)`,
+        [
+          'booking.confirmed',
+          'booking',
+          booking.id,
+          `Independently verified Safaricom payment ${checkoutRequestId}`,
+        ]
       );
 
-      if (success) {
-        const booking = await getBookingById(tx.bookingId);
-        if (booking && booking.status === 'awaiting_payment') {
-          await client.query(
-            'UPDATE bookings SET status = $1, deposit_status = $2 WHERE id = $3',
-            ['confirmed', 'held_in_escrow', booking.id]
-          );
-          await client.query(
-            `INSERT INTO audit_logs (action, actor_id, actor_role, target_type, target_id, details)
-             VALUES ($1,$2,$3,$4,$5,$6)`,
-            ['booking.confirmed', undefined, undefined, 'booking', booking.id, `Paid via callback ${checkoutRequestID}`]
-          );
-        }
-      }
+      return {
+        confirmed: true,
+        duplicate: false,
+        reason: 'verified',
+      };
     });
 
-    res.json({ received: true, success, checkoutRequestID });
+    res.json({
+      received: true,
+      success: settlement.confirmed,
+      duplicate: settlement.duplicate,
+      reason: settlement.reason,
+      checkoutRequestId,
+    });
   })
 );
 
@@ -849,13 +1578,24 @@ app.post(
   })
 );
 
-// ---------- Telemetry read (admin/host) ----------
+// ---------- Telemetry read (admin/host only) ----------
 app.get(
   '/api/telemetry',
-  requireAuth,
+  requireHost,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
     const vehicleId = (req.query.vehicleId as string) || undefined;
-    const events = await getTelemetryEvents(vehicleId);
+
+    if (req.session.role === 'super_admin') {
+      res.json(await getTelemetryEvents(vehicleId));
+      return;
+    }
+
+    // Hosts can only access telemetry for vehicles they own.
+    const events = await getTelemetryEventsByHost(
+      req.session.userId!,
+      vehicleId
+    );
+
     res.json(events);
   })
 );
@@ -872,6 +1612,9 @@ export { app };
 async function startServer(): Promise<void> {
   if (usePostgres) {
     await runMigrations();
+    if (isDemo) {
+      await seedDemoDatabase();
+    }
   }
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Msafiri server running on http://0.0.0.0:${PORT} (pg=${usePostgres})`);

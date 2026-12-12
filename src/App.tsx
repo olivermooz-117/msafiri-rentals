@@ -12,6 +12,7 @@ import type {
   HubOption,
 } from './types/marketplace';
 import { formatKes } from './utils/format';
+import { apiJson, apiRequest, setCsrfToken } from './utils/api';
 import { VehicleImage } from './components/VehicleImage';
 import { BookingModal } from './components/BookingModal';
 import { KycModal } from './components/KycModal';
@@ -29,23 +30,11 @@ interface UserSession {
   phone: string;
 }
 
-function headersWithCsrf(csrfToken: string | null, init: RequestInit = {}) {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(init.headers as Record<string, string>),
-  };
-  if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
-  return { ...init, headers };
-}
-
-async function apiJson(url: string, init: RequestInit): Promise<Response> {
-  return fetch(url, { ...init, credentials: 'include' });
-}
-
 export default function App() {
   const [user, setUser] = useState<UserSession | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [csrfToken, setCsrfToken] = useState<string | null>(null);
+  const [csrfToken, setCsrfTokenState] = useState<string | null>(null);
+  const [demoMode, setDemoMode] = useState<boolean>(false);
 
   const [data, setData] = useState<{ hubs: HubOption[]; vehicles: Vehicle[]; settings: PlatformSettings } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -77,15 +66,31 @@ export default function App() {
         const csrfRes = await fetch('/api/auth/csrf-token', { credentials: 'include' });
         if (csrfRes.ok) {
           const csrfJson = await csrfRes.json();
-          setCsrfToken(csrfJson.csrfToken);
+          const token = csrfJson.csrfToken;
+          setCsrfToken(token);
+          setCsrfTokenState(token);
         }
       } else {
         setUser(null);
         setCsrfToken(null);
+        setCsrfTokenState(null);
+      }
+      // Detect whether the backend is running in demonstration mode so the UI
+      // can label simulated actions correctly.
+      try {
+        const demoRes = await fetch('/api/demo/status', { credentials: 'include' });
+        if (demoRes.ok) {
+          const demoJson = await demoRes.json();
+          setDemoMode(Boolean(demoJson.demoMode));
+        }
+      } catch {
+        setDemoMode(false);
       }
     } catch {
       setUser(null);
       setCsrfToken(null);
+      setCsrfTokenState(null);
+      setDemoMode(false);
     } finally {
       setAuthLoading(false);
     }
@@ -141,12 +146,12 @@ export default function App() {
 
       try {
         if (authMode === 'register') {
-          await apiJson('/api/auth/register', {
+          await apiRequest('/api/auth/register', {
             method: 'POST',
             body: JSON.stringify({ fullName, phone, email, password, role }),
           });
         } else {
-          await apiJson('/api/auth/login', {
+          await apiRequest('/api/auth/login', {
             method: 'POST',
             body: JSON.stringify({ phone, password }),
           });
@@ -163,14 +168,18 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      await apiRequest('/api/auth/logout', {
+        method: 'POST',
+        headers: csrfToken ? { 'X-CSRF-Token': csrfToken } : {},
+      });
     } catch {
       // ignore
     }
     setUser(null);
+    setCsrfTokenState(null);
     setCsrfToken(null);
     setAuthOpen(false);
-  }, []);
+  }, [csrfToken]);
 
   const availableHubs = useMemo(() => {
     if (!data) return [];
@@ -575,7 +584,7 @@ export default function App() {
                               }
                               setBookingVehicle(vehicle);
                             }}
-                            className={`px-4 py-2 text-xs font-medium text-white bg-[#047857] hover:bg:#[065F46] rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                            className={`px-4 py-2 text-xs font-medium text-white bg-[#047857] hover:bg-[#065F46] rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                               !user ? 'opacity-60 cursor-not-allowed' : ''
                             }`}
                           >
@@ -595,6 +604,7 @@ export default function App() {
           <TripsView
             bookings={bookings}
             transactions={[]}
+            csrfToken={csrfToken}
             onRefresh={loadMyData}
             onExploreFleet={() => setActiveTab('fleet')}
           />
@@ -606,15 +616,17 @@ export default function App() {
             hubs={data.hubs}
             transactions={[]}
             onRefresh={loadPublic}
+            csrfToken={csrfToken}
           />
         )}
 
         {!authLoading && !loading && data && activeTab === 'admin' && user && isAdmin && (
           <AdminView
-            bookings={bookings}
             vehicles={data.vehicles}
             settings={data.settings}
-            onRefresh={loadMyData}
+            onRefresh={loadPublic}
+            csrfToken={csrfToken}
+            demoMode={demoMode}
           />
         )}
 
@@ -631,8 +643,7 @@ export default function App() {
             <button type="button" onClick={() => setActiveTab('fleet')} className="hover:text-[#111827]">
               Fleet Directory
             </button>
-            <button type="button" onClick={() => setActiveTab('host')} className="hover:text-[#]
-111827]">
+            <button type="button" onClick={() => setActiveTab('host')} className="hover:text-[#111827]">
               Host Onboarding
             </button>
             <button type="button" onClick={() => setActiveTab('blueprint')} className="hover:text-[#111827]">
@@ -650,6 +661,7 @@ export default function App() {
           user={user}
           kycSubmissions={kycSubmissions}
           csrfToken={csrfToken}
+          demoMode={demoMode}
           initialMode={modeFilter}
           onClose={() => setBookingVehicle(null)}
           onOpenKyc={() => {
@@ -663,6 +675,8 @@ export default function App() {
       {kycOpen && user && (
         <KycModal
           kycSubmissions={kycSubmissions.filter((k) => k.userId === user.id)}
+          csrfToken={csrfToken}
+          demoMode={demoMode}
           onClose={() => setKycOpen(false)}
           onSubmitted={loadMyData}
         />
@@ -733,8 +747,7 @@ function AuthModal({
         </div>
         <div className="p-6 space-y-4">
           {error && (
-            <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#]
-B91C1C]">
+            <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#B91C1C]">
               {error}
             </div>
           )}
@@ -742,8 +755,7 @@ B91C1C]">
             {mode === 'register' && (
               <>
                 <div>
-                  <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+                  <label className="block text-xs font-medium text-[#374151] mb-1">
                     Full Legal Name
                   </label>
                   <input
@@ -755,8 +767,7 @@ B91C1C]">
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+                    <label className="block text-xs font-medium text-[#374151] mb-1">
                       Phone Number
                     </label>
                     <input
@@ -768,8 +779,7 @@ B91C1C]">
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+                    <label className="block text-xs font-medium text-[#374151] mb-1">
                       Email Address
                     </label>
                     <input
@@ -782,8 +792,7 @@ B91C1C]">
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+                  <label className="block text-xs font-medium text-[#374151] mb-1">
                     Role
                   </label>
                   <select
@@ -797,8 +806,7 @@ B91C1C]">
               </>
             )}
             <div>
-              <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+              <label className="block text-xs font-medium text-[#374151] mb-1">
                 Phone Number
               </label>
               <input
@@ -810,8 +818,7 @@ B91C1C]">
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#]
-374151] mb-1">
+              <label className="block text-xs font-medium text-[#374151] mb-1">
                 Password
               </label>
               <input
@@ -820,7 +827,7 @@ B91C1C]">
                 required
                 minLength={8}
                 placeholder="••••••••"
-                className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg font-mono-tabular focus:outline-none focus:border:#[047857]"
+                className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg font-mono-tabular focus:outline-none focus:border-[#047857]"
               />
             </div>
             <div className="flex items-center justify-between pt-2">

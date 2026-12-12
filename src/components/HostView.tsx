@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CalendarOff, Plus, Check } from 'lucide-react';
 import type {
   City,
@@ -8,15 +8,17 @@ import type {
   VehicleCategory,
 } from '../types/marketplace';
 import { formatKes } from '../utils/format';
+import { apiRequest } from '../utils/api';
 
 interface HostViewProps {
   vehicles: Vehicle[];
   hubs: HubOption[];
   transactions: MpesaTransaction[];
   onRefresh: () => Promise<void>;
+  csrfToken?: string | null;
 }
 
-export function HostView({ vehicles, hubs, transactions, onRefresh }: HostViewProps) {
+export function HostView({ vehicles, hubs, transactions, onRefresh, csrfToken }: HostViewProps) {
   const [showAddForm, setShowAddForm] = useState(false);
   const [make, setMake] = useState('Toyota');
   const [model, setModel] = useState('Fielder Hybrid');
@@ -32,7 +34,24 @@ export function HostView({ vehicles, hubs, transactions, onRefresh }: HostViewPr
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [hostVehicles, setHostVehicles] = useState<Vehicle[]>(vehicles);
   const [blockDatesMap, setBlockDatesMap] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiRequest('/api/host/vehicles');
+        if (res.ok) {
+          const data = await res.json();
+          if (!cancelled) setHostVehicles(Array.isArray(data) ? data : []);
+        }
+      } catch {
+        // keep previously loaded vehicles
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [onRefresh]);
 
   const hostPayouts = transactions.filter((t) => t.txType === 'Host Payout B2C');
   const totalPayoutKes = hostPayouts.reduce((sum, t) => sum + t.amountKes, 0);
@@ -43,9 +62,11 @@ export function HostView({ vehicles, hubs, transactions, onRefresh }: HostViewPr
     setSaving(true);
     try {
       const cityHub = hubs.find((h) => h.city === city)?.name ?? `${city} Central Hub`;
-      const res = await fetch('/api/vehicles', {
+      const headers: Record<string, string> = {};
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      const res = await apiRequest('/api/vehicles', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           make,
           model,
@@ -77,9 +98,11 @@ export function HostView({ vehicles, hubs, transactions, onRefresh }: HostViewPr
   async function handleToggleBlockDate(vehicleId: string, action: 'block' | 'unblock', dateValue?: string) {
     const date = dateValue ?? blockDatesMap[vehicleId] ?? '2026-12-22';
     if (!date) return;
-    await fetch(`/api/vehicles/${vehicleId}/availability`, {
+    const headers: Record<string, string> = {};
+    if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+    await apiRequest(`/api/vehicles/${vehicleId}/availability`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ date, action }),
     });
     await onRefresh();
@@ -103,24 +126,24 @@ export function HostView({ vehicles, hubs, transactions, onRefresh }: HostViewPr
         </button>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white border border-[#E5E7EB] rounded-xl p-5">
-          <p className="text-xs text-[#6B7280]">Active NTSA-Verified Fleet</p>
-          <p className="text-2xl font-semibold font-mono-tabular text-[#111827] mt-1">
-            {vehicles.length} Vehicles
-          </p>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="bg-white border border-[#E5E7EB] rounded-xl p-5">
+            <p className="text-xs text-[#6B7280]">Active Fleet (demo vehicles)</p>
+            <p className="text-2xl font-semibold font-mono-tabular text-[#111827] mt-1">
+              {hostVehicles.length} Vehicles
+            </p>
+          </div>
+          <div className="bg-white border border-[#E5E7EB] rounded-xl p-5">
+            <p className="text-xs text-[#6B7280]">Simulated Settled Payouts</p>
+            <p className="text-2xl font-semibold font-mono-tabular text-[#047857] mt-1">
+              {formatKes(totalPayoutKes)}
+            </p>
+          </div>
+          <div className="bg-white border border-[#E5E7EB] rounded-xl p-5">
+            <p className="text-xs text-[#6B7280]">Verification status</p>
+            <p className="text-2xl font-semibold text-[#111827] mt-1">Not verified</p>
+          </div>
         </div>
-        <div className="bg-white border border-[#E5E7EB] rounded-xl p-5">
-          <p className="text-xs text-[#6B7280]">Settled M-Pesa B2C Payouts</p>
-          <p className="text-2xl font-semibold font-mono-tabular text-[#047857] mt-1">
-            {formatKes(totalPayoutKes)}
-          </p>
-        </div>
-        <div className="bg-white border border-[#E5E7EB] rounded-xl p-5">
-          <p className="text-xs text-[#6B7280]">Logbook & Insurance Status</p>
-          <p className="text-2xl font-semibold text-[#111827] mt-1">100% Compliant</p>
-        </div>
-      </div>
 
       {showAddForm && (
         <form
@@ -128,7 +151,7 @@ export function HostView({ vehicles, hubs, transactions, onRefresh }: HostViewPr
           className="bg-white border border-[#E5E7EB] rounded-xl p-6 space-y-4"
         >
           <h2 className="text-base font-semibold text-[#111827]">
-            Register Vehicle (NTSA Logbook & Inspection Verified)
+            Register Vehicle (Demo)
           </h2>
           {error && (
             <div className="p-3 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#B91C1C]">
@@ -264,7 +287,7 @@ export function HostView({ vehicles, hubs, transactions, onRefresh }: HostViewPr
       <div className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-[#E5E7EB]">
           <h2 className="text-base font-semibold text-[#111827]">
-            Real-Time Fleet Calendar & NTSA Compliance
+            Fleet Calendar & Booking Blocks
           </h2>
           <p className="text-xs text-[#6B7280] mt-0.5">
             Block walk-in or maintenance dates to prevent double bookings across channels.
@@ -283,7 +306,7 @@ export function HostView({ vehicles, hubs, transactions, onRefresh }: HostViewPr
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E5E7EB]">
-              {vehicles.map((v) => (
+              {hostVehicles.map((v) => (
                 <tr key={v.id} className="hover:bg-[#F9FAFB]/60">
                   <td className="py-3.5 px-4">
                     <p className="font-medium text-[#111827]">

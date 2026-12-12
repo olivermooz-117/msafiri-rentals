@@ -1,5 +1,15 @@
 import { useState } from 'react';
 import { Car } from 'lucide-react';
+import demioImage from '../assets/images/car_mazda_demio_1796819600521.jpg';
+import rav4Image from '../assets/images/car_toyota_rav4_1796819601101.jpg';
+import hiaceImage from '../assets/images/car_toyota_hiace_van_1796819601488.jpg';
+
+const localImageAliases: Record<string, string> = {
+  '/img/demio.jpg': demioImage,
+  '/img/car_mazda_demio_1796819600521.jpg': demioImage,
+  '/img/car_toyota_rav4_1796819601101.jpg': rav4Image,
+  '/img/car_toyota_hiace_van_1796819601488.jpg': hiaceImage,
+};
 
 interface VehicleImageProps {
   src: string;
@@ -24,7 +34,7 @@ export function VehicleImage({ src, alt, title, className = '' }: VehicleImagePr
 
   return (
     <img
-      src={src}
+      src={localImageAliases[src] ?? src}
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}

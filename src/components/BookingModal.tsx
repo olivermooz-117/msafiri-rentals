@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { X, ShieldCheck, Smartphone, CreditCard, ArrowRight, Clock, Phone } from 'lucide-react';
+import { X, ShieldCheck, Smartphone, CreditCard, ArrowRight, Clock, Phone, CheckCircle2 } from 'lucide-react';
 import type {
   Booking,
   City,
@@ -24,6 +24,7 @@ interface BookingModalProps {
   user: UserSession;
   kycSubmissions: KycSubmission[];
   csrfToken: string | null;
+  demoMode: boolean;
   initialMode: HireMode | 'All';
   onClose: () => void;
   onOpenKyc: () => void;
@@ -48,6 +49,7 @@ export function BookingModal({
   user,
   kycSubmissions,
   csrfToken,
+  demoMode,
   initialMode,
   onClose,
   onOpenKyc,
@@ -74,11 +76,13 @@ export function BookingModal({
   const [renterName, setRenterName] = useState<string>(user.fullName);
   const [renterPhone, setRenterPhone] = useState<string>(user.phone);
 
-  const [step, setStep] = useState<'configure' | 'pay' | 'pending'>('configure');
+  const [step, setStep] = useState<'configure' | 'pay' | 'pending' | 'confirmed'>('configure');
   const [paymentChannel, setPaymentChannel] = useState<
     'M-Pesa Express' | 'International Card'
   >('M-Pesa Express');
   const [activeBooking, setActiveBooking] = useState<Booking | null>(null);
+  const [paymentOutcome, setPaymentOutcome] = useState<'success' | 'failure' | null>(null);
+  const [receiptNumber, setReceiptNumber] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -108,8 +112,18 @@ export function BookingModal({
     return settings.mombasaKisumuRelocationKes;
   }, [dropoffCity, vehicle.city, settings]);
 
+  const pickupHubOption = pickupHubs.find((hub) => hub.name === pickupHub);
+  const dropoffHubOption = dropoffHubs.find((hub) => hub.name === dropoffHub);
+
+  const deliveryFeeKes =
+    pickupHubOption && dropoffHubOption
+      ? pickupHubOption.id === dropoffHubOption.id
+        ? pickupHubOption.deliveryFeeKes
+        : pickupHubOption.deliveryFeeKes + dropoffHubOption.deliveryFeeKes
+      : 0;
+
   const depositKes = hireMode === 'Airport Transfer' ? 0 : vehicle.securityDepositKes;
-  const totalKes = baseSubtotal + chauffeurFee + relocationFee + depositKes;
+  const totalKes = baseSubtotal + chauffeurFee + relocationFee + deliveryFeeKes + depositKes;
 
   function handleSelectKyc(id: string) {
     setSelectedKycId(id);
@@ -170,10 +184,39 @@ export function BookingModal({
       // Never mark the booking as paid here: settlement happens only after the
       // verified Safaricom callback (server-side). Show payment-initiated state.
       setActiveBooking(data.booking as Booking);
+      setPaymentOutcome(null);
+      setReceiptNumber(null);
       setStep('pending');
       await onBookingCompleted();
     } catch {
       setError('Payment gateway error. Please retry.');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleCompletePayment(outcome: 'success' | 'failure') {
+    if (!activeBooking) return;
+    if (!demoMode) return;
+    setError(null);
+    setLoading(true);
+    try {
+      const res = await apiPost('/api/mpesa/demo/complete-payment', {
+        bookingId: activeBooking.id,
+        outcome,
+      }, csrfToken);
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error ?? 'Simulated payment completion failed.');
+        return;
+      }
+      setPaymentOutcome(outcome);
+      setReceiptNumber(data.receiptNumber ?? null);
+      setActiveBooking(data.booking as Booking);
+      setStep('confirmed');
+      await onBookingCompleted();
+    } catch {
+      setError('Simulated payment could not be completed.');
     } finally {
       setLoading(false);
     }
@@ -239,8 +282,7 @@ export function BookingModal({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#]
-6B7280] mb-1">
+                  <label className="block text-xs font-medium text-[#6B7280] mb-1">
                     Pickup hub
                   </label>
                   <select
@@ -326,6 +368,12 @@ export function BookingModal({
                       <span className="font-mono-tabular">{formatKes(relocationFee)}</span>
                     </div>
                   )}
+                  {deliveryFeeKes > 0 && (
+                    <div className="flex justify-between text-sm">
+                      <span className="text-[#6B7280]">Hub delivery and handover</span>
+                      <span className="font-mono-tabular">{formatKes(deliveryFeeKes)}</span>
+                    </div>
+                  )}
                   {depositKes > 0 && (
                     <div className="flex justify-between text-sm">
                       <span className="text-[#6B7280]">Security deposit</span>
@@ -340,8 +388,7 @@ export function BookingModal({
               </div>
 
               <div className="pt-4">
-                <label className="block text-xs font-medium text-[#]
-6B7280] mb-2">
+                <label className="block text-xs font-medium text-[#6B7280] mb-2">
                   Renter name
                 </label>
                 <input
@@ -349,8 +396,7 @@ export function BookingModal({
                   onChange={(e) => setRenterName(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:border-[#047857]"
                 />
-                <label className="block text-xs font-medium text-[#]
-6B7280] mb-1 mt-3">
+                <label className="block text-xs font-medium text-[#6B7280] mb-1 mt-3">
                   Renter phone
                 </label>
                 <input
@@ -387,8 +433,7 @@ export function BookingModal({
                 to {renterPhone}
               </p>
               <div className="pt-3 border-t border-[#E5E7EB] space-y-3">
-                <label className="block text-xs font-medium text-[#]
-6B7280] mb-1">
+                <label className="block text-xs font-medium text-[#6B7280] mb-1">
                   Channel
                 </label>
                 <select
@@ -397,17 +442,24 @@ export function BookingModal({
                   className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:border-[#047857]"
                 >
                   <option value="M-Pesa Express">M-Pesa Express (STK Push)</option>
-                  <option value="International Card">International Card</option>
+                  {!demoMode && (
+                    <option value="International Card">International Card</option>
+                  )}
                 </select>
+                {demoMode && paymentChannel === 'International Card' && (
+                  <p className="text-xs text-[#6B7280]">
+                    International Card payments are not available in demonstration mode.
+                  </p>
+                )}
                 <p className="text-xs text-[#6B7280]">
-                  Enter your M-Pesa PIN on your phone to authorize. Your booking
-                  stays <em>awaiting payment</em> until Safaricom confirms the
-                  transaction — no receipt is issued until payment is verified.
+                  {demoMode
+                    ? 'Demo: STK push is simulated. After sending, complete the payment below.'
+                    : 'Enter your M-Pesa PIN on your phone to authorize. Your booking stays awaiting payment until Safaricom confirms the transaction.'}
                 </p>
                 <button
                   onClick={handlePayStkPush}
-                  disabled={loading}
-                  className="w-full px-5 py-2.5 text-sm font-medium text-white bg-[#047857] hover:bg-[#065F46] rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  disabled={loading || paymentChannel === 'International Card'}
+                  className="w-full px-5 py-2.5 text-sm font-medium text-white bg-[#047857] hover:bg-[#065F46] rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
                 >
                   {loading ? 'Sending STK push...' : 'Send STK Push'}
                 </button>
@@ -430,13 +482,76 @@ export function BookingModal({
               <p className="text-sm text-[#6B7280]">
                 The STK push has been sent to {renterPhone}. Your booking is{' '}
                 <span className="font-semibold text-[#D97706]">awaiting payment</span>{' '}
-                until Safaricom confirms the transaction. You can check your trips
-                for the updated status.
+                until confirmation.
               </p>
+              {demoMode && (
+                <div className="pt-3 border-t border-[#E5E7EB] space-y-3">
+                  <p className="text-xs font-medium text-[#6B7280]">
+                    Complete the simulated payment:
+                  </p>
+                  <div className="flex gap-3">
+                    <button
+                      onClick={() => handleCompletePayment('success')}
+                      disabled={loading}
+                      className="flex-1 px-5 py-2.5 text-sm font-medium text-white bg-[#047857] hover:bg-[#065F46] rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                    >
+                      {loading ? 'Simulating...' : 'Simulate Success'}
+                    </button>
+                    <button
+                      onClick={() => handleCompletePayment('failure')}
+                      disabled={loading}
+                      className="flex-1 px-5 py-2.5 text-sm font-medium text-[#B91C1C] border border-[#FECACA] rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                    >
+                      Simulate Failure
+                    </button>
+                  </div>
+                  <p className="text-xs text-[#6B7280]">
+                    Both outcomes are simulated. No real money moves.
+                  </p>
+                </div>
+              )}
+              {!demoMode && (
+                <p className="text-sm text-[#6B7280]">
+                  You can check your trips for the updated status.
+                </p>
+              )}
               <button
                 onClick={() => {
                   setStep('configure');
                   setActiveBooking(null);
+                }}
+                className="w-full px-5 py-2 text-sm font-medium text-[#6B7280] hover:bg-[#F3F4F6] rounded-lg transition-colors"
+              >
+                Close
+              </button>
+            </>
+          )}
+
+          {step === 'confirmed' && activeBooking && (
+            <>
+              <div className="flex items-center gap-3">
+                <CheckCircle2 className="w-5 h-5 text-[#047857]" />
+                <span className="font-semibold text-[#111827]">
+                  {paymentOutcome === 'success' ? 'Payment Confirmed' : 'Payment Failed'}
+                </span>
+              </div>
+              <p className="text-sm text-[#6B7280]">
+                {paymentOutcome === 'success'
+                  ? `Your booking is now confirmed. ${receiptNumber ? `Reference: ${receiptNumber}` : ''} No real money moved — this is a demonstration simulation.`
+                  : 'The simulated payment failed. Your booking remains awaiting payment.'}
+              </p>
+              {paymentOutcome === 'success' && (
+                <p className="text-xs text-[#047857] bg-[#ECFDF5] border border-[#A7F3D0] rounded-lg px-3 py-2 mt-3">
+                  The security deposit remains pending administrative review; no deposit
+                  is released or claimed in this demonstration.
+                </p>
+              )}
+              <button
+                onClick={() => {
+                  setStep('configure');
+                  setActiveBooking(null);
+                  setPaymentOutcome(null);
+                  setReceiptNumber(null);
                 }}
                 className="w-full px-5 py-2 text-sm font-medium text-[#6B7280] hover:bg-[#F3F4F6] rounded-lg transition-colors"
               >

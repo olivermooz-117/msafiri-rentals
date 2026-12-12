@@ -103,20 +103,53 @@ export async function createRenterAgent(app: Express): Promise<AuthedAgent> {
   const agent: Agent = request(app);
   const phone = '254712345678';
   const email = `renter${Date.now()}@example.co.ke`;
-  const reg = await agent.post('/api/auth/register').send({
+  await agent.post('/api/auth/register').send({
     fullName: 'Test Renter',
     phone,
     email,
     password: 'password123',
     role: 'renter',
   });
-  const cookie = reg.headers['set-cookie']?.[0]!;
-  await agent
+  const login = await agent
     .post('/api/auth/login')
-    .set('Cookie', cookie)
     .send({ phone, password: 'password123' });
+  const cookie = login.headers['set-cookie']?.[0]!;
   const csrfToken = await getCsrfToken(agent, cookie);
   const userId = await getUserId(agent, cookie);
+  return { agent, csrfToken, userId, cookie };
+}
+
+export async function createHostAgent(app: Express): Promise<AuthedAgent> {
+  const agent: Agent = request(app);
+  const phone = randPhone();
+  const email = `host${Date.now()}${Math.floor(Math.random() * 10000)}@example.co.ke`;
+  const password = 'HostPass123';
+  const passwordHash = await hash(password, 12);
+
+  await query(
+    `INSERT INTO users
+      (role, full_name, phone, email, password_hash, email_verified)
+     VALUES ('host', 'Test Host', $1, $2, $3, TRUE)`,
+    [phone, email, passwordHash]
+  );
+
+  const login = await agent
+    .post('/api/auth/login')
+    .send({ phone, password });
+
+  if (login.status !== 200) {
+    throw new Error('Could not authenticate test host.');
+  }
+
+  const cookie = login.headers['set-cookie']?.[0];
+
+  if (!cookie) {
+    throw new Error('Test host session cookie was not returned.');
+  }
+
+  const csrfToken = await getCsrfToken(agent, cookie);
+  const userId = await getUserId(agent, cookie);
+
   return { agent, csrfToken, userId, cookie };
 }
 

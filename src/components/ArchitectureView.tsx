@@ -1,62 +1,7 @@
 import { useState } from 'react';
-
-const SCHEMA_SQL_SNIPPET = `-- Core Kenya Car Hire Marketplace Tables (PostgreSQL 16)
-CREATE TYPE city_enum AS ENUM ('Nairobi', 'Mombasa', 'Kisumu');
-CREATE TYPE hire_mode_enum AS ENUM ('Self-Drive', 'Chauffeur-Driven', 'Airport Transfer');
-
-CREATE TABLE kyc_documents (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id),
-  kyc_type TEXT NOT NULL, -- 'kenyan_resident' | 'international_tourist'
-  national_id_or_passport TEXT NOT NULL,
-  ntsa_license_or_idp TEXT NOT NULL,
-  license_issue_date DATE NOT NULL,
-  kra_pin TEXT,
-  status TEXT NOT NULL DEFAULT 'pending_review'
-);
-
-CREATE TABLE vehicles (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  host_id UUID NOT NULL REFERENCES host_agencies(id),
-  plate_number TEXT UNIQUE NOT NULL, -- e.g. KDM 450T
-  city city_enum NOT NULL,
-  category TEXT NOT NULL,
-  daily_rate_kes INTEGER NOT NULL,
-  security_deposit_kes INTEGER NOT NULL,
-  ntsa_inspection_expiry DATE NOT NULL,
-  insurance_policy_type TEXT NOT NULL
-);
-
-CREATE TABLE bookings (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  agreement_code TEXT UNIQUE NOT NULL,
-  vehicle_id UUID NOT NULL REFERENCES vehicles(id),
-  pickup_hub TEXT NOT NULL,
-  dropoff_hub TEXT NOT NULL,
-  relocation_fee_kes INTEGER NOT NULL DEFAULT 0,
-  deposit_status TEXT NOT NULL DEFAULT 'held_in_escrow',
-  status TEXT NOT NULL DEFAULT 'confirmed'
-);
-
-CREATE TABLE mpesa_transactions (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  booking_id UUID NOT NULL REFERENCES bookings(id),
-  checkout_request_id TEXT UNIQUE,
-  mpesa_receipt_number TEXT,
-  tx_type TEXT NOT NULL, -- 'Booking Payment' | 'Security Deposit Escrow' | 'Deposit Release' | 'Host Payout B2C'
-  amount_kes INTEGER NOT NULL
-);
-
-CREATE TABLE inspection_checklists (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  booking_id UUID NOT NULL REFERENCES bookings(id),
-  stage TEXT NOT NULL, -- 'pre_trip' | 'post_trip'
-  odometer_km INTEGER NOT NULL,
-  fuel_level_pct INTEGER NOT NULL,
-  photo_urls JSONB NOT NULL,
-  renter_signature TEXT NOT NULL,
-  host_signature TEXT NOT NULL
-);`;
+import initialMigration from '../../server/migrations/001_initial.sql?raw';
+import deliveryFeeMigration from '../../server/migrations/002_booking_delivery_fee.sql?raw';
+import dropoffCityMigration from '../../server/migrations/003_validate_dropoff_city.sql?raw';
 
 export function ArchitectureView() {
   const [activeTab, setActiveTab] = useState<'stack' | 'schema' | 'roadmap'>('stack');
@@ -101,28 +46,28 @@ export function ArchitectureView() {
               01. Recommended Tech Stack (Mobile-First Web + API)
             </h2>
             <p className="text-sm text-[#4B5563] leading-relaxed">
-              A Progressive Web App (React + TypeScript + Tailwind CSS) delivers zero-install booking for incoming JKIA/Moi Airport tourists and low-bandwidth resilience on Kenyan mobile networks, backed by a Node.js/Express REST API and PostgreSQL with row-level locking on booking dates.
+              A Progressive Web App (React + TypeScript + Tailwind CSS) delivers zero-install booking for incoming JKIA/Moi Airport tourists and low-bandwidth resilience on Kenyan mobile networks, backed by a Node.js/Express REST API and PostgreSQL with per-vehicle advisory locks and transactional overlap checks.
             </p>
             <ul className="text-sm text-[#374151] space-y-2 pt-2 border-t border-[#E5E7EB]">
               <li>Client: React 19 + TypeScript + Vite PWA (Mobile &lt; 15% sticky height)</li>
               <li>Backend: Node.js + Express + Idempotent Daraja Webhook Handlers</li>
-              <li>Database: PostgreSQL 16 (Exclusion constraints on vehicle availability)</li>
+              <li>Database: PostgreSQL (per-vehicle advisory locks and transactional overlap checks)</li>
               <li>Object Storage: S3 / GCS signed URLs for NTSA logs & 6-point handover photos</li>
             </ul>
           </div>
 
           <div className="bg-white border border-[#E5E7EB] rounded-xl p-6 space-y-3">
             <h2 className="text-base font-semibold text-[#111827]">
-              02. Safaricom Daraja M-Pesa & Escrow Flow
+              02. Safaricom Daraja M-Pesa Verification
             </h2>
             <p className="text-sm text-[#4B5563] leading-relaxed">
-              Bookings split settlement cleanly between rental revenue and refundable security deposits so host payouts never mix with escrow liabilities.
+              M-Pesa Express initiates STK Push. The callback is independently checked through Safaricom STK Query before a booking payment is confirmed. Escrow custody, deposit refunds, and host payouts are not implemented.
             </p>
             <ol className="text-sm text-[#374151] space-y-2 pt-2 border-t border-[#E5E7EB] list-decimal list-inside">
-              <li>Booking created in Awaiting Payment; dates tentatively locked for 10 mins.</li>
+              <li>Booking is created with awaiting_payment status and checked against overlapping vehicle reservations inside a transaction.</li>
               <li>Backend calls Daraja STK Push (`/mpesa/stkpush/v1/processrequest`).</li>
-              <li>Callback confirms receipt (`UL...`), locks deposit in Escrow ledger, and dispatches WhatsApp/Africa&apos;s Talking SMS agreement.</li>
-              <li>Clean Post-Trip signed checklist triggers Daraja B2C deposit refund + Host B2C payout.</li>
+              <li>Safaricom callback triggers a server-side STK Query; only a successful verified result confirms the booking payment.</li>
+              <li>Security deposits remain pending. Escrow custody, automatic refunds, and host payouts are not implemented.</li>
             </ol>
           </div>
         </div>
@@ -132,13 +77,34 @@ export function ArchitectureView() {
         <div className="bg-white border border-[#E5E7EB] rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-[#E5E7EB] flex items-center justify-between">
             <h2 className="text-base font-semibold text-[#111827]">
-              Production DDL (`src/db/schema.sql`)
+              Applied PostgreSQL Migrations
             </h2>
-            <span className="text-xs font-mono-tabular text-[#6B7280]">PostgreSQL 16</span>
+            <span className="text-xs font-mono-tabular text-[#6B7280]">server/migrations/</span>
           </div>
-          <pre className="p-6 text-xs font-mono text-[#111827] bg-[#F9FAFB] overflow-x-auto leading-relaxed">
-            {SCHEMA_SQL_SNIPPET}
-          </pre>
+          <div className="p-6 space-y-8">
+            <p className="text-sm text-[#4B5563]">
+              These SQL files are loaded directly from the migrations used by the backend.
+              They are the source of truth for the database schema.
+            </p>
+            <section className="space-y-3">
+              <h3 className="text-sm font-semibold text-[#111827]">001_initial.sql — Core marketplace schema</h3>
+              <pre className="p-4 text-xs font-mono text-[#111827] bg-[#F9FAFB] overflow-x-auto leading-relaxed">
+                {initialMigration}
+              </pre>
+            </section>
+            <section className="space-y-3">
+              <h3 className="text-sm font-semibold text-[#111827]">002_booking_delivery_fee.sql</h3>
+              <pre className="p-4 text-xs font-mono text-[#111827] bg-[#F9FAFB] overflow-x-auto leading-relaxed">
+                {deliveryFeeMigration}
+              </pre>
+            </section>
+            <section className="space-y-3">
+              <h3 className="text-sm font-semibold text-[#111827]">003_validate_dropoff_city.sql</h3>
+              <pre className="p-4 text-xs font-mono text-[#111827] bg-[#F9FAFB] overflow-x-auto leading-relaxed">
+                {dropoffCityMigration}
+              </pre>
+            </section>
+          </div>
         </div>
       )}
 

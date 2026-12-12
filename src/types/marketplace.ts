@@ -100,8 +100,9 @@ export interface MpesaTransaction {
     | 'Security Deposit Escrow'
     | 'Deposit Release'
     | 'Host Payout B2C';
-  checkoutRequestId: string;
-  mpesaReceiptNumber: string;
+  checkoutRequestId: string | null;
+  merchantRequestId?: string | null;
+  mpesaReceiptNumber: string | null;
   status: 'pending_stk' | 'escrow_held' | 'settled' | 'released' | 'failed';
   createdAt: string;
 }
@@ -122,6 +123,9 @@ export interface InspectionChecklist {
     interior: boolean;
     dashboard: boolean;
   };
+  damageReported: boolean;
+  damageCategory?: 'bodywork' | 'glass' | 'interior' | 'mechanical' | 'tires' | 'other';
+  damageSeverity?: 'minor' | 'moderate' | 'severe';
   damageNotes: string;
   renterSignature: string;
   hostSignature: string;
@@ -132,6 +136,7 @@ export interface Booking {
   id: string;
   agreementCode: string;
   vehicleId: string;
+  renterId?: string;
   vehicleTitle: string;
   plateNumber: string;
   renterName: string;
@@ -143,6 +148,7 @@ export interface Booking {
   dropoffHub: string;
   isOneWay: boolean;
   relocationFeeKes: number;
+  deliveryFeeKes: number;
   hireMode: HireMode;
   startDate: string;
   endDate: string;

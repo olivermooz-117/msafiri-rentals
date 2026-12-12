@@ -52,7 +52,7 @@ const baseBooking = {
 };
 
 async function verifiedRenter(app: any) {
-  const { agent, cookie, csrfToken } = await createRenterAgent(app);
+  const { agent, cookie, csrfToken, userId } = await createRenterAgent(app);
   await agent
     .post('/api/kyc')
     .set('Cookie', cookie)
@@ -73,7 +73,7 @@ async function verifiedRenter(app: any) {
     .set('Cookie', adminCookie)
     .set('X-CSRF-Token', adminCsrf)
     .send({ status: 'verified' });
-  return { agent, cookie, csrfToken };
+  return { agent, cookie, csrfToken, userId };
 }
 
 describe('Bookings', () => {
@@ -225,6 +225,171 @@ describe('Bookings', () => {
     expect(res.status).toBe(201);
     expect(res.body.chauffeurFeeKes).toBeGreaterThan(0);
     expect(res.body.baseSubtotalKes).toBeLessThan(8 * 4800);
+  });
+
+
+  it('rejects bookings starting in the past', async () => {
+    const { agent, cookie, csrfToken } = await verifiedRenter(app);
+
+    const res = await agent
+      .post('/api/bookings')
+      .set('Cookie', cookie)
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        ...baseBooking,
+        vehicleId,
+        renterName: 'Alice',
+        renterPhone: '254712345678',
+        hireMode: 'Chauffeur-Driven',
+        startDate: '2026-12-01',
+        endDate: '2026-12-03',
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('past');
+  });
+
+  it('rejects bookings exceeding 90 rental days instead of truncating them', async () => {
+    const { agent, cookie, csrfToken } = await verifiedRenter(app);
+
+    const res = await agent
+      .post('/api/bookings')
+      .set('Cookie', cookie)
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        ...baseBooking,
+        vehicleId,
+        renterName: 'Alice',
+        renterPhone: '254712345678',
+        hireMode: 'Chauffeur-Driven',
+        startDate: '2026-12-21',
+        endDate: '2027-04-20',
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('90 days');
+  });
+
+  it('prevents two same-day bookings for the same vehicle', async () => {
+    const { agent, cookie, csrfToken } = await verifiedRenter(app);
+
+    const payload = {
+      ...baseBooking,
+      vehicleId,
+      renterName: 'Alice',
+      renterPhone: '254712345678',
+      hireMode: 'Chauffeur-Driven',
+      startDate: '2026-12-21',
+      endDate: '2026-12-21',
+    };
+
+    const first = await agent
+      .post('/api/bookings')
+      .set('Cookie', cookie)
+      .set('X-CSRF-Token', csrfToken)
+      .send(payload);
+
+    expect(first.status).toBe(201);
+    expect(first.body.days).toBe(1);
+
+    const second = await agent
+      .post('/api/bookings')
+      .set('Cookie', cookie)
+      .set('X-CSRF-Token', csrfToken)
+      .send(payload);
+
+    expect(second.status).toBe(409);
+  });
+
+  it('rejects a KYC record belonging to another user', async () => {
+    const { agent, cookie, csrfToken, userId } = await verifiedRenter(app);
+
+    const foreignUser = await queryOne<{ id: string }>(
+      `INSERT INTO users
+        (role, full_name, phone, email, password_hash, email_verified)
+       VALUES ('renter', 'Other Renter', '254711111222',
+               'other-kyc-owner@example.co.ke', 'x', TRUE)
+       RETURNING id`
+    );
+
+    const foreignKyc = await queryOne<{ id: string }>(
+      `INSERT INTO kyc_submissions
+        (user_id, user_type, full_name, phone, email,
+         id_or_passport_number, license_number, license_issue_date,
+         years_experience, age, status)
+       VALUES ($1, 'Kenyan Resident', 'Encrypted Name', 'Encrypted Phone',
+               'Encrypted Email', 'Encrypted ID', 'Encrypted License',
+               '2019-01-01', 7, 30, 'verified')
+       RETURNING id`,
+      [foreignUser!.id]
+    );
+
+    expect(foreignUser!.id).not.toBe(userId);
+
+    const res = await agent
+      .post('/api/bookings')
+      .set('Cookie', cookie)
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        ...baseBooking,
+        vehicleId,
+        renterName: 'Alice',
+        renterPhone: '254712345678',
+        kycId: foreignKyc!.id,
+        hireMode: 'Self-Drive',
+      });
+
+    expect(res.status).toBe(403);
+  });
+
+  it('rejects fabricated pickup and drop-off hubs', async () => {
+    const { agent, cookie, csrfToken } = await verifiedRenter(app);
+
+    const res = await agent
+      .post('/api/bookings')
+      .set('Cookie', cookie)
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        ...baseBooking,
+        vehicleId,
+        renterName: 'Alice',
+        renterPhone: '254712345678',
+        hireMode: 'Chauffeur-Driven',
+        pickupHub: 'Fake Nairobi Hub',
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('valid pickup');
+  });
+
+  it('includes the selected drop-off hub delivery fee in the server total', async () => {
+    const { agent, cookie, csrfToken } = await verifiedRenter(app);
+
+    const res = await agent
+      .post('/api/bookings')
+      .set('Cookie', cookie)
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        ...baseBooking,
+        vehicleId,
+        renterName: 'Alice',
+        renterPhone: '254712345678',
+        hireMode: 'Chauffeur-Driven',
+        dropoffCity: 'Mombasa',
+        dropoffHub: 'Moi International Airport',
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.deliveryFeeKes).toBe(1200);
+
+    const expected =
+      res.body.baseSubtotalKes +
+      res.body.chauffeurFeeKes +
+      res.body.relocationFeeKes +
+      res.body.deliveryFeeKes +
+      res.body.depositKes;
+
+    expect(res.body.totalChargedKes).toBe(expected);
   });
 
   it('concurrent booking attempts allow only one', async () => {

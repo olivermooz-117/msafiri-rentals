@@ -21,3 +21,6 @@ coverage/
 # Local data / JSON persistence backup (obsolete; PostgreSQL is the production database)
 data/
 *.backup
+
+# Local secrets and sensitive user data
+/data/*.json
