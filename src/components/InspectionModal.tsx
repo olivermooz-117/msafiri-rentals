@@ -2,15 +2,17 @@ import { useState } from 'react';
 import { X, Camera, FileCheck2 } from 'lucide-react';
 import type { Booking } from '../types/marketplace';
 import { formatKes } from '../utils/format';
+import { apiRequest } from '../utils/api';
 
 interface InspectionModalProps {
   booking: Booking;
   stage: 'Pre-Trip' | 'Post-Trip';
+  csrfToken?: string | null;
   onClose: () => void;
   onSaved: () => Promise<void>;
 }
 
-export function InspectionModal({ booking, stage, onClose, onSaved }: InspectionModalProps) {
+export function InspectionModal({ booking, stage, csrfToken, onClose, onSaved }: InspectionModalProps) {
   const initialOdo = booking.preInspection ? booking.preInspection.odometerKm + 240 : 64210;
   const [odometerKm, setOdometerKm] = useState<number>(initialOdo);
   const [fuelLevelPct, setFuelLevelPct] = useState<number>(
@@ -53,9 +55,11 @@ export function InspectionModal({ booking, stage, onClose, onSaved }: Inspection
     setError(null);
     setSaving(true);
     try {
-      const res = await fetch(`/api/bookings/${booking.id}/inspections`, {
+      const headers: Record<string, string> = {};
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      const res = await apiRequest(`/api/bookings/${booking.id}/inspections`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           stage,
           odometerKm,

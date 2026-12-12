@@ -136,6 +136,7 @@ export interface Booking {
   id: string;
   agreementCode: string;
   vehicleId: string;
+  renterId?: string;
   vehicleTitle: string;
   plateNumber: string;
   renterName: string;

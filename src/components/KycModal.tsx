@@ -1,14 +1,17 @@
 import { useState } from 'react';
 import { X, ShieldCheck } from 'lucide-react';
 import type { KycSubmission, KycUserType } from '../types/marketplace';
+import { apiRequest } from '../utils/api';
 
 interface KycModalProps {
   kycSubmissions: KycSubmission[];
+  csrfToken?: string | null;
+  demoMode?: boolean;
   onClose: () => void;
   onSubmitted: () => Promise<void>;
 }
 
-export function KycModal({ kycSubmissions, onClose, onSubmitted }: KycModalProps) {
+export function KycModal({ kycSubmissions, csrfToken, onClose, onSubmitted }: KycModalProps) {
   const [userType, setUserType] = useState<KycUserType>('Kenyan Resident');
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('07');
@@ -29,9 +32,11 @@ export function KycModal({ kycSubmissions, onClose, onSubmitted }: KycModalProps
     setSuccessMsg(null);
     setSubmitting(true);
     try {
-      const res = await fetch('/api/kyc', {
+      const headers: Record<string, string> = {};
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      const res = await apiRequest('/api/kyc', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           userType,
           fullName,

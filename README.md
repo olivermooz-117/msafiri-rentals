@@ -12,7 +12,7 @@ Production-ready full-stack car rental platform for the Kenyan market. Supports 
 - **Authorization:** Role-based middleware (`super_admin`, `host`, `renter`)
 - **Encryption:** AES-256-GCM authenticated encryption for KYC fields at rest
 - **M-Pesa:** Safaricom Daraja OAuth + STK Push with callback verification
-- **Testing:** Vitest + Supertest (30 tests)
+- **Testing:** Vitest + Supertest (78 tests)
 - **Deployment:** Render (backend), Vercel (frontend)
 
 ### Directory Structure
@@ -76,6 +76,8 @@ Required variables:
 | `ADMIN_SETUP_TOKEN` | One-time token to create first super_admin |
 | `GPS_WEBHOOK_SECRET` | Secret for GPS telemetry webhook auth |
 | `DARAJA_ENV` | `sandbox` or `production` |
+| `DEMO_MODE` | Set to `true` to run the site in demonstration mode (isolated demo database) |
+| `DEMO_DATABASE_URL` | Required when `DEMO_MODE=true`: PostgreSQL connection string for the dedicated demo database |
 | `DARAJA_CONSUMER_KEY` | Safaricom Daraja consumer key |
 | `DARAJA_CONSUMER_SECRET` | Safaricom Daraja consumer secret |
 | `DARAJA_SHORTCODE` | Daraja paybill/shortcode |
@@ -109,6 +111,71 @@ curl -X POST http://localhost:3000/api/auth/setup-admin \
   -d '{"fullName":"Admin One","phone":"254700000000","email":"admin@example.co.ke","password":"AdminPass123"}'
 ```
 Then rotate `ADMIN_SETUP_TOKEN` immediately.
+
+## Demonstration Mode
+
+The site can be run in a controlled **demonstration mode** (`DEMO_MODE=true`) so visitors can explore the renter, host, and administrator workflows without real money, real identity verification, or live Safaricom/Daraja integration.
+
+### How it works
+- When `DEMO_MODE=true`, the backend connects exclusively to the database given by `DEMO_DATABASE_URL`. Demo data never touches the production/development database (`DATABASE_URL`).
+- If `DEMO_MODE=true` but `DEMO_DATABASE_URL` is not set, the server refuses to start (it will not fall back to the production database).
+- A deterministic set of demonstration accounts and sample data is seeded into the demo database on startup. The seed is idempotent: restarting the server does not duplicate data.
+- A banner in the UI reads: **"DEMONSTRATION MODE — All bookings, payments, verification decisions, and tracking events are simulated. No real money or external verification is involved."**
+
+### Running the demonstration
+```bash
+# 1. Create a dedicated demo database (never point this at production)
+createdb msafiri_demo
+
+# 2. Configure environment
+cp .env.example .env
+# Set these in .env:
+# DEMO_MODE=true
+# DEMO_DATABASE_URL=postgresql://msafiri:msafiri_dev_password@localhost:5432/msafiri_demo
+
+# 3. Run migrations against the demo database
+DEMO_MODE=true DEMO_DATABASE_URL=... npx tsx server/migrate.ts
+# (or start the server, which runs migrations + demo seed automatically)
+
+# 4. Start the backend
+DEMO_MODE=true DEMO_DATABASE_URL=... npm run start
+
+# 5. Start the frontend
+npm run dev
+```
+
+### Demonstration accounts
+All accounts below exist only in the demo database and use the password `DemoPass123`.
+
+| Role | Phone | Email | Purpose |
+|------|-------|-------|---------|
+| Renter | `254700000001` | `renter.demo@msafiri.example` | Browse fleet, book, simulate payment, trips & inspections |
+| Host | `254700000002` | `host.demo@msafiri.example` | View own vehicles, register a demo vehicle, block dates |
+| Super Administrator | `254700000003` | `admin.demo@msafiri.example` | Review KYC, update settings, send demo telemetry, view all bookings |
+
+### What is simulated
+- M-Pesa payments: the STK push is accepted without calling Safaricom; a separate "complete payment" action simulates success or failure. No money moves and no receipt represents a real transaction.
+- KYC verification: admin approval/rejection produces a simulated status, not a real-world identity verification.
+- GPS telemetry: the admin "Send Demo Tracker Ping" records a simulated event; no real tracking hardware is involved.
+- Deposits: security deposits remain `pending`; no deposit is released, claimed, or paid out.
+
+### What is NOT part of the demonstration
+- Real Safaricom Daraja / M-Pesa transactions (STK push, callbacks, B2C payouts) — kept separate behind the production Daraja integration.
+- Real escrow, automatic refunds, or host payouts.
+- Real NTSA, immigration, or KRA identity verification.
+- Real GPS tracking hardware.
+- Inspection photo uploads / cloud storage (the checklist is a demonstration record with six photo-evidence checkboxes).
+
+### Demo-mode API endpoints
+| Method | Path | Description (demo only) |
+|--------|------|-------------------------|
+| GET | `/api/demo/status` | Returns `{ demoMode: true }` |
+| POST | `/api/mpesa/demo/complete-payment` | Simulate payment success/failure for an awaiting-payment booking |
+| GET | `/api/admin/bookings` | All demo bookings (super admin) |
+| GET | `/api/host/vehicles` | The authenticated host's own vehicles |
+| POST | `/api/demo/telemetry` | Record a simulated tracker event (super admin) |
+
+Outside demonstration mode (`DEMO_MODE` not `true`), all of the above return `404`, confirming demo functionality is isolated.
 
 ## Database Migrations
 
@@ -259,6 +326,6 @@ Test coverage: authentication (login, invalid creds, logout, role-based access),
 - [ ] `vercel.json` points to actual Render backend (not placeholder)
 - [ ] `npm run build` passes
 - [ ] `npm run lint` passes
-- [ ] `npm test` passes (30 tests)
+- [ ] `npm test` passes (78 tests)
 - [ ] No secrets in `.env`, `.env*` not committed (see `.gitignore`)
 - [ ] `.env.example` contains only placeholder values

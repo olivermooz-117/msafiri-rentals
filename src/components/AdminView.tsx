@@ -8,25 +8,28 @@ import type {
   Vehicle,
 } from '../types/marketplace';
 import { formatKes } from '../utils/format';
+import { apiRequest } from '../utils/api';
 
 interface AdminViewProps {
   kycSubmissions?: KycSubmission[];
-  bookings?: Booking[];
   vehicles?: Vehicle[];
-  telemetryEvents?: GpsTelemetryEvent[];
   settings: PlatformSettings;
   onRefresh: () => Promise<void>;
+  csrfToken?: string | null;
+  demoMode?: boolean;
 }
 
 export function AdminView({
   kycSubmissions = [],
-  bookings = [],
   vehicles = [],
-  telemetryEvents = [],
   settings,
   onRefresh,
+  csrfToken,
+  demoMode = false,
 }: AdminViewProps) {
   const [adminKycs, setAdminKycs] = useState<KycSubmission[]>(kycSubmissions);
+  const [adminBookings, setAdminBookings] = useState<Booking[]>([]);
+  const [telemetryEvents, setTelemetryEvents] = useState<GpsTelemetryEvent[]>([]);
   const [commissionPct, setCommissionPct] = useState(settings.commissionPct);
   const [nboMbaFee, setNboMbaFee] = useState(settings.nairobiMombasaRelocationKes);
   const [nboKisFee, setNboKisFee] = useState(settings.nairobiKisumuRelocationKes);
@@ -37,6 +40,7 @@ export function AdminView({
   );
   const [savingSettings, setSavingSettings] = useState(false);
   const [pingingGps, setPingingGps] = useState(false);
+  const [demoStatus, setDemoStatus] = useState<string | null>(null);
 
   useEffect(() => {
     setAdminKycs(kycSubmissions);
@@ -46,7 +50,7 @@ export function AdminView({
     // Admin-only: fetch all KYC submissions for review (server decrypts sensitive fields).
     void (async () => {
       try {
-        const res = await fetch('/api/kyc', { credentials: 'include' });
+        const res = await apiRequest('/api/kyc');
         if (res.ok) setAdminKycs(await res.json());
       } catch {
         // ignore; table remains empty
@@ -54,34 +58,78 @@ export function AdminView({
     })();
   }, []);
 
+  useEffect(() => {
+    if (!demoMode) return;
+    void (async () => {
+      try {
+        const res = await apiRequest('/api/admin/bookings');
+        if (res.ok) setAdminBookings(await res.json());
+      } catch {
+        // ignore
+      }
+    })();
+  }, [demoMode]);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await apiRequest('/api/telemetry');
+        if (res.ok) {
+          const data = await res.json();
+          setTelemetryEvents(Array.isArray(data) ? data : []);
+        }
+      } catch {
+        // ignore
+      }
+    })();
+  }, []);
+
   async function handleKycDecision(id: string, status: 'verified' | 'rejected') {
-    await fetch(`/api/kyc/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        status,
-        notes:
-          status === 'verified'
-            ? 'Approved by Super Admin after NTSA / Passport check.'
-            : 'Rejected: Document expired or illegible.',
-      }),
-    });
-    await onRefresh();
+    const headers: Record<string, string> = {};
+    if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+    try {
+      const res = await apiRequest(`/api/kyc/${id}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({
+          status,
+          notes:
+            status === 'verified'
+              ? 'Approved by Super Admin after NTSA / Passport check.'
+              : 'Rejected: Document expired or illegible.',
+        }),
+      });
+      if (!res.ok) {
+        setDemoStatus('KYC decision failed.');
+        return;
+      }
+      setDemoStatus(`KYC ${status === 'verified' ? 'approved' : 'rejected'} (simulated).`);
+      await onRefresh();
+    } catch {
+      setDemoStatus('KYC decision failed.');
+    }
   }
 
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
     setSavingSettings(true);
     try {
-      await fetch('/api/admin/settings', {
+      const headers: Record<string, string> = {};
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      const res = await apiRequest('/api/admin/settings', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           commissionPct: Number(commissionPct),
           nairobiMombasaRelocationKes: Number(nboMbaFee),
           nairobiKisumuRelocationKes: Number(nboKisFee),
         }),
       });
+      if (!res.ok) {
+        setDemoStatus('Settings update failed.');
+        return;
+      }
+      setDemoStatus('Platform settings updated (demo).');
       await onRefresh();
     } finally {
       setSavingSettings(false);
@@ -89,17 +137,28 @@ export function AdminView({
   }
 
   async function handleSimulateTelemetry() {
+    if (!demoMode) {
+      setDemoStatus('Telemetry simulation is only available in demonstration mode.');
+      return;
+    }
     setPingingGps(true);
     try {
-      await fetch('/api/webhooks/gps-telemetry', {
+      const headers: Record<string, string> = {};
+      if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      const res = await apiRequest('/api/demo/telemetry', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           vehicleId: selectedVehicleId,
           speedKmh: Number(simSpeed),
           geofenceStatus: simGeofence,
         }),
       });
+      if (!res.ok) {
+        setDemoStatus('Telemetry simulation failed.');
+        return;
+      }
+      setDemoStatus('Demo tracker event recorded (simulated).');
       await onRefresh();
     } finally {
       setPingingGps(false);
@@ -108,7 +167,7 @@ export function AdminView({
 
   const citySummary = (['Nairobi', 'Mombasa', 'Kisumu'] as const).map((city) => {
     const cityVehicles = vehicles.filter((v) => v.city === city).length;
-    const cityBookings = bookings.filter((b) => b.city === city);
+    const cityBookings = adminBookings.filter((b) => b.city === city);
     const gmv = cityBookings.reduce((sum, b) => sum + b.totalChargedKes, 0);
     return { city, cityVehicles, bookingCount: cityBookings.length, gmv };
   });
@@ -116,10 +175,15 @@ export function AdminView({
   return (
     <section className="space-y-8">
       <div className="pb-4 border-b border-[#E5E7EB]">
-        <p className="text-xs text-[#6B7280]">Super Admin Governance · NTSA KYC, Escrow & Telemetry</p>
+        <p className="text-xs text-[#6B7280]">
+          Super Admin Governance · KYC Review, Rates & Demo Telemetry
+        </p>
         <h1 className="text-2xl sm:text-3xl font-semibold text-[#111827] mt-1">
           Operations & Compliance Control
         </h1>
+        {demoStatus && (
+          <p className="text-xs text-[#6B7280] mt-1">{demoStatus}</p>
+        )}
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -272,10 +336,10 @@ export function AdminView({
         <div className="bg-white border border-[#E5E7EB] rounded-xl p-6 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold text-[#111827]">
-              GPS Tracker Webhook Ingest
+              Demo Tracker Ping (Simulated)
             </h2>
             <span className="text-xs font-mono-tabular text-[#6B7280]">
-              POST /api/webhooks/gps-telemetry
+              POST /api/demo/telemetry (demo only)
             </span>
           </div>
 
@@ -321,7 +385,7 @@ export function AdminView({
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#047857] hover:bg-[#065F46] rounded-lg transition-colors"
             >
               <Radio className="w-3.5 h-3.5" />
-              <span>{pingingGps ? 'Ingesting...' : 'Send Tracker Ping'}</span>
+              <span>{pingingGps ? 'Ingesting...' : 'Send Demo Tracker Ping'}</span>
             </button>
           </div>
 

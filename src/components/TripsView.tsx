@@ -7,6 +7,7 @@ import { InspectionModal } from './InspectionModal';
 interface TripsViewProps {
   bookings: Booking[];
   transactions: MpesaTransaction[];
+  csrfToken?: string | null;
   onRefresh: () => Promise<void>;
   onExploreFleet: () => void;
 }
@@ -14,6 +15,7 @@ interface TripsViewProps {
 export function TripsView({
   bookings,
   transactions,
+  csrfToken,
   onRefresh,
   onExploreFleet,
 }: TripsViewProps) {
@@ -27,7 +29,8 @@ export function TripsView({
       <section className="py-16 text-center border border-[#E5E7EB] rounded-xl bg-white">
         <h2 className="text-xl font-semibold text-[#111827]">No bookings recorded yet</h2>
         <p className="text-sm text-[#6B7280] mt-2 max-w-md mx-auto">
-          Reserve a verified vehicle in Nairobi, Mombasa, or Kisumu to generate a digital hire agreement and track M-Pesa escrow deposits.
+          Reserve a verified vehicle in Nairobi, Mombasa, or Kisumu to generate a
+          digital hire agreement.
         </p>
         <button
           onClick={onExploreFleet}
@@ -110,7 +113,7 @@ export function TripsView({
                       className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-[#111827] hover:bg-[#1F2937] rounded-lg transition-colors whitespace-nowrap shrink-0"
                     >
                       <ArrowRightLeft className="w-4 h-4" />
-                      <span>Complete Return & Release Escrow</span>
+                      <span>Complete Return Inspection</span>
                     </button>
                   )}
                 </div>
@@ -182,6 +185,7 @@ export function TripsView({
         <InspectionModal
           booking={inspectionTarget.booking}
           stage={inspectionTarget.stage}
+          csrfToken={csrfToken}
           onClose={() => setInspectionTarget(null)}
           onSaved={onRefresh}
         />

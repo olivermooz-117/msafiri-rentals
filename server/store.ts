@@ -14,6 +14,7 @@ import type {
   City,
   GpsTelemetryEvent,
   HubOption,
+  InspectionChecklist,
   KycSubmission,
   MpesaTransaction,
   PlatformSettings,
@@ -114,6 +115,7 @@ function rowToBooking(row: any): Booking {
     id: row.id,
     agreementCode: row.agreement_code,
     vehicleId: row.vehicle_id,
+    renterId: row.renter_id ?? undefined,
     vehicleTitle: '',
     plateNumber: '',
     renterName: row.renter_name,
@@ -139,6 +141,41 @@ function rowToBooking(row: any): Booking {
     status: row.status,
     createdAt: row.created_at,
   };
+}
+
+async function attachInspections(booking: Booking): Promise<Booking> {
+  const rows = await query<any>(
+    `SELECT id, booking_id, stage, odometer_km, fuel_level_pct, spare_wheel_ok,
+            tire_tread_ok, photo_urls, damage_notes, damage_reported,
+            damage_category, damage_severity, renter_signature,
+            host_signature, signed_at
+     FROM inspection_checklists
+     WHERE booking_id = $1`,
+    [booking.id]
+  );
+  for (const row of rows) {
+    const stage = row.stage === 'pre_trip' ? 'Pre-Trip' : 'Post-Trip';
+    const checklist: InspectionChecklist = {
+      id: row.id,
+      bookingId: row.booking_id,
+      stage,
+      odometerKm: row.odometer_km,
+      fuelLevelPct: row.fuel_level_pct,
+      spareWheelOk: row.spare_wheel_ok,
+      tireTreadOk: row.tire_tread_ok,
+      photosChecked: (row.photo_urls as any) ?? {},
+      damageReported: Boolean(row.damage_reported),
+      damageCategory: row.damage_category ?? undefined,
+      damageSeverity: row.damage_severity ?? undefined,
+      damageNotes: row.damage_notes ?? '',
+      renterSignature: row.renter_signature,
+      hostSignature: row.host_signature,
+      signedAt: String(row.signed_at),
+    };
+    if (stage === 'Pre-Trip') booking.preInspection = checklist;
+    else booking.postInspection = checklist;
+  }
+  return booking;
 }
 
 function rowToTransaction(row: any): MpesaTransaction {
@@ -339,6 +376,14 @@ export async function getVehicles(): Promise<Vehicle[]> {
   return rows.map(rowToVehicle);
 }
 
+export async function getVehiclesByHost(hostId: string): Promise<Vehicle[]> {
+  const rows = await query<Vehicle>(
+    'SELECT * FROM vehicles WHERE host_id = $1 ORDER BY is_active DESC, created_at DESC',
+    [hostId]
+  );
+  return rows.map(rowToVehicle);
+}
+
 export async function getVehicleById(id: string): Promise<Vehicle | null> {
   const row = await queryOne<Vehicle>('SELECT * FROM vehicles WHERE id = $1', [id]);
   return row ? rowToVehicle(row) : null;
@@ -349,6 +394,7 @@ export async function createVehicle(
     make: string; model: string; year: number; plateNumber: string; city: City;
     hub: string; category: string; dailyRateKes: number; weeklyDiscountPct?: number;
     chauffeurDailyKes?: number; securityDepositKes: number; insuranceType?: 'Comprehensive' | 'PSV-Compliant';
+    imageUrl?: string; ntsaInspectionExpiry?: string;
   },
   hostId: string
 ): Promise<Vehicle> {
@@ -359,9 +405,10 @@ export async function createVehicle(
     `INSERT INTO vehicles
       (host_id, make, model, year, plate_number, city, hub, category,
        daily_rate_kes, weekly_discount_pct, chauffeur_daily_kes,
-       security_deposit_kes, min_age, min_license_years, insurance_type, host_name)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-     RETURNING *`,
+       security_deposit_kes, min_age, min_license_years, insurance_type, host_name,
+       image_url, ntsa_inspection_expiry, logbook_verified)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+      RETURNING *`,
     [
       hostId, input.make.trim(), input.model.trim(), input.year,
       input.plateNumber.trim().toUpperCase(), input.city, input.hub, category,
@@ -369,6 +416,9 @@ export async function createVehicle(
       input.chauffeurDailyKes ?? 2800, input.securityDepositKes,
       minAge, minLicenseYears, input.insuranceType ?? 'Comprehensive',
       input.make.trim(),
+      input.imageUrl ?? '/img/demio.jpg',
+      input.ntsaInspectionExpiry ?? '2028-12-31',
+      false,
     ]
   );
   return rowToVehicle(row!);
@@ -432,7 +482,7 @@ export async function createBooking(
     // simultaneous requests cannot both reserve overlapping dates.
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', [input.vehicleId]);
 
-    const blockingStatuses = ['awaiting_payment', 'confirmed', 'active_trip'];
+    const blockingStatuses = ['awaiting_payment', 'confirmed', 'active_trip', 'disputed'];
     const conflict = await client.query<{ id: string }>(
       `SELECT id FROM bookings
        WHERE vehicle_id = $1 AND status = ANY($2::text[])
@@ -494,12 +544,14 @@ export async function getBookingsByUser(userId: string): Promise<Booking[]> {
      ORDER BY b.created_at DESC`,
     [userId]
   );
-  return rows.map((row) => {
-    const b = rowToBooking(row);
-    b.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
-    b.plateNumber = row.plate_number;
-    return b;
-  });
+  return Promise.all(
+    rows.map(async (row) => {
+      const b = rowToBooking(row);
+      b.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
+      b.plateNumber = row.plate_number;
+      return attachInspections(b);
+    })
+  );
 }
 
 export async function getBookingsByHost(hostId: string): Promise<Booking[]> {
@@ -512,12 +564,31 @@ export async function getBookingsByHost(hostId: string): Promise<Booking[]> {
     [hostId]
   );
 
-  return rows.map((row) => {
-    const booking = rowToBooking(row);
-    booking.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
-    booking.plateNumber = row.plate_number;
-    return booking;
-  });
+  return Promise.all(
+    rows.map(async (row) => {
+      const booking = rowToBooking(row);
+      booking.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
+      booking.plateNumber = row.plate_number;
+      return attachInspections(booking);
+    })
+  );
+}
+
+export async function getAllBookings(): Promise<Booking[]> {
+  const rows = await query<any>(
+    `SELECT b.*, v.make, v.model, v.year, v.plate_number
+     FROM bookings b
+     JOIN vehicles v ON v.id = b.vehicle_id
+     ORDER BY b.created_at DESC`
+  );
+  return Promise.all(
+    rows.map(async (row) => {
+      const booking = rowToBooking(row);
+      booking.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
+      booking.plateNumber = row.plate_number;
+      return attachInspections(booking);
+    })
+  );
 }
 
 export async function getBookingById(id: string): Promise<Booking | null> {
@@ -532,7 +603,7 @@ export async function getBookingById(id: string): Promise<Booking | null> {
   const b = rowToBooking(row);
   b.vehicleTitle = `${row.make} ${row.model} (${row.year})`;
   b.plateNumber = row.plate_number;
-  return b;
+  return attachInspections(b);
 }
 
 // ---------- M-Pesa transactions ----------

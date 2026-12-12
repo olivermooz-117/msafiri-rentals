@@ -4,6 +4,7 @@ import session from 'express-session';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import cors from 'cors';
+import { randomBytes } from 'node:crypto';
 import { validateEncryptionKey } from './server/crypto.ts';
 import authRoutes from './server/auth.ts';
 import { runMigrations } from './server/migrate.ts';
@@ -48,6 +49,8 @@ import {
   createBooking,
   getBookingsByUser,
   getBookingsByHost,
+  getVehiclesByHost,
+  getAllBookings,
   getBookingById,
   getSettings,
   updateSettings,
@@ -68,6 +71,7 @@ import {
   type GpsTelemetryEvent,
   type PlatformSettings,
 } from './server/store.ts';
+import { seedDemoDatabase } from './server/demoSeed.ts';
 import {
   kycSubmissionSchema,
   kycDecisionSchema,
@@ -163,11 +167,68 @@ const SESSION_SECRET = process.env.SESSION_SECRET;
 if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
   throw new Error('SESSION_SECRET must be set and at least 32 characters long.');
 }
-const DATABASE_URL = process.env.DATABASE_URL;
+const DEMO_MODE = process.env.DEMO_MODE === 'true';
+const DEMO_DATABASE_URL = process.env.DEMO_DATABASE_URL;
+if (DEMO_MODE && !DEMO_DATABASE_URL) {
+  throw new Error('DEMO_MODE=true requires a dedicated DEMO_DATABASE_URL (do not fall back to the production database).');
+}
+
+function postgresDatabaseIdentity(connectionString: string, variableName: string): string {
+  let parsed: URL;
+
+  try {
+    parsed = new URL(connectionString);
+  } catch {
+    throw new Error(`${variableName} must be a valid PostgreSQL URL when DEMO_MODE=true.`);
+  }
+
+  if (
+    parsed.protocol !== 'postgres:' &&
+    parsed.protocol !== 'postgresql:'
+  ) {
+    throw new Error(`${variableName} must use the postgres:// or postgresql:// protocol.`);
+  }
+
+  const databaseName = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+
+  if (!parsed.hostname || !databaseName) {
+    throw new Error(`${variableName} must identify a PostgreSQL host and database.`);
+  }
+
+  return `${parsed.hostname.toLowerCase()}:${parsed.port || '5432'}/${databaseName}`;
+}
+
+if (DEMO_MODE && process.env.DATABASE_URL && DEMO_DATABASE_URL) {
+  const productionIdentity = postgresDatabaseIdentity(
+    process.env.DATABASE_URL,
+    'DATABASE_URL'
+  );
+  const demoIdentity = postgresDatabaseIdentity(
+    DEMO_DATABASE_URL,
+    'DEMO_DATABASE_URL'
+  );
+
+  if (productionIdentity === demoIdentity) {
+    throw new Error(
+      'DEMO_MODE=true requires DEMO_DATABASE_URL to identify a different PostgreSQL database from DATABASE_URL.'
+    );
+  }
+}
+
+// In demonstration mode the application runs exclusively against a dedicated
+// demo database so demo data never touches production data. Override the
+// connection string before the pool is created so every store query targets
+// the demo database only.
+const DATABASE_URL = DEMO_MODE ? DEMO_DATABASE_URL : process.env.DATABASE_URL;
+if (DEMO_MODE) {
+  process.env.DATABASE_URL = DATABASE_URL;
+}
 const usePostgres = Boolean(DATABASE_URL);
 if (usePostgres) {
   validateEncryptionKey();
 }
+
+const isDemo = DEMO_MODE;
 
 const app = express();
 app.set('trust proxy', 1);
@@ -764,71 +825,267 @@ app.post(
       throw error;
     }
 
-    let darajaResult;
+    let checkoutRequestId: string | null = null;
+    let merchantRequestId: string | null = null;
+    let darajaResult: any = null;
 
-    try {
-      darajaResult = await stkPush({
-        phone: normalizedPhone,
-        amountKes,
-        accountReference: booking.agreementCode,
-        transactionDesc: `Msafiri booking ${booking.agreementCode}`,
-      });
-    } catch (error) {
-      // A network failure can happen after Safaricom accepted the request.
-      // Do not mark the attempt failed or allow an immediate duplicate charge.
+    if (isDemo) {
+      // Demonstration mode: do not call Safaricom. Simulate an accepted STK push
+      // with a deterministic checkout request id so the renter can then complete
+      // a simulated payment via /api/mpesa/demo/complete-payment.
+      checkoutRequestId = `ws_CO_demo_${booking.id}`;
+      merchantRequestId = `ws_MR_demo_${booking.id}`;
+      darajaResult = {
+        MerchantRequestID: merchantRequestId,
+        CheckoutRequestID: checkoutRequestId,
+        ResponseCode: '0',
+        ResponseDescription: 'Demo: STK push accepted (simulated).',
+      };
       await query(
         `UPDATE mpesa_transactions
-         SET result_desc = $1, updated_at = NOW()
-         WHERE id = $2 AND status = 'pending_stk'`,
+         SET merchant_request_id = $1, checkout_request_id = $2,
+             result_desc = $3, updated_at = NOW()
+         WHERE id = $4 AND status = 'pending_stk'`,
+        [merchantRequestId, checkoutRequestId, darajaResult.ResponseDescription, paymentIntentId]
+      );
+    } else {
+      let result;
+      try {
+        result = await stkPush({
+          phone: normalizedPhone,
+          amountKes,
+          accountReference: booking.agreementCode,
+          transactionDesc: `Msafiri booking ${booking.agreementCode}`,
+        });
+      } catch (error) {
+        // A network failure can happen after Safaricom accepted the request.
+        // Do not mark the attempt failed or allow an immediate duplicate charge.
+        await query(
+          `UPDATE mpesa_transactions
+           SET result_desc = $1, updated_at = NOW()
+           WHERE id = $2 AND status = 'pending_stk'`,
+          [
+            'STK initiation outcome is unknown. Manual reconciliation is required before retrying.',
+            paymentIntentId,
+          ]
+        );
+
+        console.error('M-Pesa STK initiation could not be confirmed.');
+
+        res.status(502).json({
+          error: 'We could not confirm the STK request outcome. Do not retry yet; the payment attempt requires reconciliation.',
+        });
+        return;
+      }
+
+      darajaResult = result;
+      checkoutRequestId = result.checkoutRequestId;
+      merchantRequestId = result.merchantRequestId;
+
+      const saved = await query(
+        `UPDATE mpesa_transactions
+         SET merchant_request_id = $1,
+             checkout_request_id = $2,
+             result_desc = $3,
+             updated_at = NOW()
+         WHERE id = $4
+           AND status = 'pending_stk'
+         RETURNING id`,
         [
-          'STK initiation outcome is unknown. Manual reconciliation is required before retrying.',
+          result.merchantRequestId,
+          result.checkoutRequestId,
+          result.responseDescription,
           paymentIntentId,
         ]
       );
 
-      console.error('M-Pesa STK initiation could not be confirmed.');
+      if (!saved.length) {
+        console.error('Could not persist Safaricom payment identifiers.');
 
-      res.status(502).json({
-        error: 'We could not confirm the STK request outcome. Do not retry yet; the payment attempt requires reconciliation.',
-      });
-      return;
+        res.status(500).json({
+          error: 'Safaricom accepted the payment request, but its identifiers could not be saved. Contact support before retrying.',
+        });
+        return;
+      }
     }
 
-    const saved = await query(
-      `UPDATE mpesa_transactions
-       SET merchant_request_id = $1,
-           checkout_request_id = $2,
-           result_desc = $3,
-           updated_at = NOW()
-       WHERE id = $4
-         AND status = 'pending_stk'
-       RETURNING id`,
-      [
-        darajaResult.merchantRequestId,
-        darajaResult.checkoutRequestId,
-        darajaResult.responseDescription,
-        paymentIntentId,
-      ]
-    );
-
-    if (!saved.length) {
-      console.error('Could not persist Safaricom payment identifiers.');
-
-      res.status(500).json({
-        error: 'Safaricom accepted the payment request, but its identifiers could not be saved. Contact support before retrying.',
-      });
-      return;
-    }
-
+    const bookingPayload = await getBookingById(booking.id);
     res.status(202).json({
+      booking: bookingPayload ?? booking,
       bookingId: booking.id,
       paymentTransactionId: paymentIntentId,
-      checkoutRequestId: darajaResult.checkoutRequestId,
-      merchantRequestId: darajaResult.merchantRequestId,
-      darajaConfigured: true,
-      darajaResult,
-      message: 'STK push accepted. The booking remains awaiting payment until Safaricom status verification succeeds.',
+      checkoutRequestId,
+      merchantRequestId,
+      darajaConfigured: isDemo ? true : darajaConfigured(),
+      demoSimulated: isDemo,
+      darajaResult: isDemo ? undefined : darajaResult,
+      message: isDemo
+        ? 'Demo: STK push accepted (simulated). Complete the payment using the demo payment buttons.'
+        : 'STK push accepted. The booking remains awaiting payment until Safaricom status verification succeeds.',
     });
+  })
+);
+
+// ---------- Demo: simulated payment completion ----------
+app.post(
+  '/api/mpesa/demo/complete-payment',
+  requireAuth,
+  requireCsrf,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (!isDemo) {
+      res.status(404).json({ error: 'Not available outside demonstration mode.' });
+      return;
+    }
+    const { bookingId, outcome } = req.body as {
+      bookingId: string;
+      outcome: 'success' | 'failure';
+    };
+    if (outcome !== 'success' && outcome !== 'failure') {
+      res.status(400).json({ error: 'outcome must be "success" or "failure".' });
+      return;
+    }
+
+    const booking = await getBookingById(bookingId);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    if (booking.renterId !== req.session.userId) {
+      res.status(403).json({ error: 'Not your booking.' });
+      return;
+    }
+    if (booking.status !== 'awaiting_payment') {
+      res.status(409).json({ error: 'This booking is not awaiting payment.' });
+      return;
+    }
+
+    const tx = await queryOne<{ id: string; status: string }>(
+      `SELECT id, status FROM mpesa_transactions
+       WHERE booking_id = $1 AND tx_type = 'Booking Payment'
+       ORDER BY created_at DESC LIMIT 1`,
+      [bookingId]
+    );
+    if (!tx) {
+      res.status(404).json({ error: 'No pending payment attempt found for this booking.' });
+      return;
+    }
+    if (tx.status !== 'pending_stk') {
+      res.status(409).json({ error: `Payment already ${tx.status}. Duplicate completion is not allowed.` });
+      return;
+    }
+
+    const receiptNumber = outcome === 'success' ? `DEMO-${randomBytes(6).toString('hex').toUpperCase()}` : null;
+
+    await withTransaction(async (client) => {
+      await client.query(
+        `UPDATE mpesa_transactions
+          SET status = $1, mpesa_receipt_number = $2,
+              result_desc = $3, updated_at = NOW()
+          WHERE id = $4`,
+        [
+          outcome === 'success' ? 'settled' : 'failed',
+          receiptNumber,
+          outcome === 'success' ? 'Demo: simulated payment settled.' : 'Demo: simulated payment failed.',
+          tx.id,
+        ]
+      );
+      if (outcome === 'success') {
+        await client.query(
+          `UPDATE bookings SET status = 'confirmed', deposit_status = 'pending' WHERE id = $1`,
+          [bookingId]
+        );
+      }
+    });
+
+    const updated = await getBookingById(bookingId);
+    res.json({
+      booking: updated ?? booking,
+      outcome,
+      receiptNumber,
+      message: outcome === 'success'
+        ? 'Demo: payment simulated as successful. Booking is now confirmed.'
+        : 'Demo: payment simulated as failed. Booking remains awaiting payment.',
+    });
+  })
+);
+
+// ---------- Demo: admin view of all bookings ----------
+app.get(
+  '/api/admin/bookings',
+  requireAuth,
+  requireAdmin,
+  asyncHandler(async (_req, res) => {
+    if (!isDemo) {
+      res.status(404).json({ error: 'Not available outside demonstration mode.' });
+      return;
+    }
+    const bookings = await getAllBookings();
+    res.json(bookings);
+  })
+);
+
+// ---------- Demo: host's own vehicles ----------
+app.get(
+  '/api/host/vehicles',
+  requireAuth,
+  requireHost,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (!isDemo) {
+      res.status(404).json({ error: 'Not available outside demonstration mode.' });
+      return;
+    }
+    const vehicles = await getVehiclesByHost(req.session.userId!);
+    res.json(vehicles);
+  })
+);
+
+// ---------- Demo: public demo-mode status ----------
+app.get(
+  '/api/demo/status',
+  asyncHandler(async (_req, res) => {
+    res.json({ demoMode: isDemo });
+  })
+);
+
+// ---------- Demo: simulated telemetry event ----------
+app.post(
+  '/api/demo/telemetry',
+  requireAuth,
+  requireCsrf,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    if (!isDemo) {
+      res.status(404).json({ error: 'Not available outside demonstration mode.' });
+      return;
+    }
+    const { vehicleId } = req.body as { vehicleId?: string };
+    if (!vehicleId) {
+      res.status(400).json({ error: 'vehicleId is required.' });
+      return;
+    }
+    // Demonstration telemetry may only be triggered by a super administrator.
+    if (req.session.role !== 'super_admin') {
+      res.status(403).json({ error: 'Only a super administrator can simulate telemetry.' });
+      return;
+    }
+    const vehicle = await getVehicleById(vehicleId);
+    if (!vehicle) {
+      res.status(400).json({ error: 'Unknown vehicle ID.' });
+      return;
+    }
+    const event = await createTelemetryEvent({
+      vehicleId,
+      lat: -1.286389 + Math.random() * 0.01,
+      lng: 36.817223 + Math.random() * 0.01,
+      speedKmh: 25 + Math.round(Math.random() * 50),
+      geofenceStatus: 'Inside Corridor',
+    });
+    await createAuditLog({
+      action: 'demo.telemetry_simulated',
+      targetType: 'vehicle',
+      targetId: vehicleId,
+      details: `speed=${event.speedKmh}km/h geofence=${event.geofenceStatus}`,
+    });
+    res.status(201).json({ id: event.id, receivedAt: event.timestamp });
   })
 );
 
@@ -1355,6 +1612,9 @@ export { app };
 async function startServer(): Promise<void> {
   if (usePostgres) {
     await runMigrations();
+    if (isDemo) {
+      await seedDemoDatabase();
+    }
   }
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Msafiri server running on http://0.0.0.0:${PORT} (pg=${usePostgres})`);
