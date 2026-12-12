@@ -61,13 +61,13 @@ export function ArchitectureView() {
               02. Safaricom Daraja M-Pesa Verification
             </h2>
             <p className="text-sm text-[#4B5563] leading-relaxed">
-              M-Pesa Express initiates STK Push. The callback is independently checked through Safaricom STK Query before a booking payment is confirmed. Escrow custody, deposit refunds, and host payouts are not implemented.
+              M-Pesa Express initiates STK Push. The callback is independently checked through Safaricom STK Query before a booking payment is confirmed. Msafiri does not hold funds in escrow: completed trips queue host payouts and deposit refunds, and an admin sends them by M-Pesa and marks them paid.
             </p>
             <ol className="text-sm text-[#374151] space-y-2 pt-2 border-t border-[#E5E7EB] list-decimal list-inside">
               <li>Booking is created with awaiting_payment status and checked against overlapping vehicle reservations inside a transaction.</li>
               <li>Backend calls Daraja STK Push (`/mpesa/stkpush/v1/processrequest`).</li>
               <li>Safaricom callback triggers a server-side STK Query; only a successful verified result confirms the booking payment.</li>
-              <li>Security deposits remain pending. Escrow custody, automatic refunds, and host payouts are not implemented.</li>
+              <li>Security deposits are collected with the rental. Refunds and host payouts are queued for an admin to send manually (no automatic B2C yet).</li>
             </ol>
           </div>
         </div>

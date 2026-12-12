@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { CheckCircle2, XCircle, Radio, Save } from 'lucide-react';
 import type {
   Booking,
@@ -9,6 +9,7 @@ import type {
 } from '../types/marketplace';
 import { formatKes } from '../utils/format';
 import { apiRequest } from '../utils/api';
+import { AdminOps } from './AdminOps';
 
 interface AdminViewProps {
   kycSubmissions?: KycSubmission[];
@@ -42,33 +43,33 @@ export function AdminView({
   const [pingingGps, setPingingGps] = useState(false);
   const [demoStatus, setDemoStatus] = useState<string | null>(null);
 
-  useEffect(() => {
-    setAdminKycs(kycSubmissions);
-  }, [kycSubmissions]);
-
-  useEffect(() => {
-    // Admin-only: fetch all KYC submissions for review (server decrypts sensitive fields).
-    void (async () => {
-      try {
-        const res = await apiRequest('/api/kyc');
-        if (res.ok) setAdminKycs(await res.json());
-      } catch {
-        // ignore; table remains empty
-      }
-    })();
+  // Admin-only: fetch all KYC submissions for review (server decrypts sensitive fields).
+  // The `kycSubmissions` prop only holds the admin's own records, so it must not overwrite this list.
+  const loadAdminKycs = useCallback(async () => {
+    try {
+      const res = await apiRequest('/api/kyc');
+      if (res.ok) setAdminKycs(await res.json());
+    } catch {
+      // ignore; table remains empty
+    }
   }, []);
 
   useEffect(() => {
-    if (!demoMode) return;
-    void (async () => {
-      try {
-        const res = await apiRequest('/api/admin/bookings');
-        if (res.ok) setAdminBookings(await res.json());
-      } catch {
-        // ignore
-      }
-    })();
-  }, [demoMode]);
+    void loadAdminKycs();
+  }, [loadAdminKycs]);
+
+  const loadAdminBookings = useCallback(async () => {
+    try {
+      const res = await apiRequest('/api/admin/bookings');
+      if (res.ok) setAdminBookings(await res.json());
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAdminBookings();
+  }, [loadAdminBookings]);
 
   useEffect(() => {
     void (async () => {
@@ -103,7 +104,8 @@ export function AdminView({
         setDemoStatus('KYC decision failed.');
         return;
       }
-      setDemoStatus(`KYC ${status === 'verified' ? 'approved' : 'rejected'} (simulated).`);
+      setDemoStatus(`KYC ${status === 'verified' ? 'approved' : 'rejected'}.`);
+      await loadAdminKycs();
       await onRefresh();
     } catch {
       setDemoStatus('KYC decision failed.');
@@ -185,6 +187,15 @@ export function AdminView({
           <p className="text-xs text-[#6B7280] mt-1">{demoStatus}</p>
         )}
       </div>
+
+      <AdminOps
+        bookings={adminBookings}
+        csrfToken={csrfToken ?? null}
+        onChanged={async () => {
+          await loadAdminBookings();
+          await onRefresh();
+        }}
+      />
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {citySummary.map((row) => (

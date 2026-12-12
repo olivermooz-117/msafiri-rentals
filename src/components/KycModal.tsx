@@ -19,7 +19,8 @@ export function KycModal({ kycSubmissions, csrfToken, onClose, onSubmitted }: Ky
   const [idOrPassportNumber, setIdOrPassportNumber] = useState('');
   const [licenseNumber, setLicenseNumber] = useState('');
   const [licenseIssueDate, setLicenseIssueDate] = useState('2021-04-15');
-  const [age, setAge] = useState(27);
+  const [dateOfBirth, setDateOfBirth] = useState('1995-01-15');
+  const [licenseExpiryDate, setLicenseExpiryDate] = useState('2030-04-15');
   const [kraPin, setKraPin] = useState('');
   const [idpNumber, setIdpNumber] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -45,7 +46,8 @@ export function KycModal({ kycSubmissions, csrfToken, onClose, onSubmitted }: Ky
           idOrPassportNumber,
           licenseNumber,
           licenseIssueDate,
-          age,
+          dateOfBirth,
+          licenseExpiryDate,
           kraPin: userType === 'Kenyan Resident' ? kraPin : undefined,
           idpNumber: userType === 'International Tourist' ? idpNumber : undefined,
         }),
@@ -56,7 +58,7 @@ export function KycModal({ kycSubmissions, csrfToken, onClose, onSubmitted }: Ky
         return;
       }
       setSuccessMsg(
-        `KYC submitted for ${data.fullName}. Queued for Super Admin NTSA verification.`
+        `KYC submitted for ${fullName}. Queued for Super Admin NTSA verification.`
       );
       setFullName('');
       setIdOrPassportNumber('');
@@ -181,15 +183,13 @@ export function KycModal({ kycSubmissions, csrfToken, onClose, onSubmitted }: Ky
               </div>
               <div>
                 <label className="block text-xs font-medium text-[#374151] mb-1">
-                  Driver Age (Min 23–25)
+                  Date of Birth (age is worked out from this)
                 </label>
                 <input
-                  type="number"
-                  min={18}
-                  max={85}
+                  type="date"
                   required
-                  value={age}
-                  onChange={(e) => setAge(Number(e.target.value))}
+                  value={dateOfBirth}
+                  onChange={(e) => setDateOfBirth(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg font-mono-tabular focus:outline-none focus:border-[#047857]"
                 />
               </div>
@@ -206,6 +206,18 @@ export function KycModal({ kycSubmissions, csrfToken, onClose, onSubmitted }: Ky
                   value={licenseIssueDate}
                   onChange={(e) => setLicenseIssueDate(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:border-[#047857]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#374151] mb-1">
+                  Licence Expiry Date
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={licenseExpiryDate}
+                  onChange={(e) => setLicenseExpiryDate(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg font-mono-tabular focus:outline-none focus:border-[#047857]"
                 />
               </div>
               {userType === 'Kenyan Resident' ? (

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { X, ShieldCheck, Smartphone, CreditCard, ArrowRight, Clock, Phone, CheckCircle2 } from 'lucide-react';
 import type {
   Booking,
@@ -221,6 +221,35 @@ export function BookingModal({
       setLoading(false);
     }
   }
+
+  // After an STK push (real mode) ask the server to verify with Safaricom every few seconds.
+  useEffect(() => {
+    if (step !== 'pending' || !activeBooking || demoMode) return;
+    const id = activeBooking.id;
+    let stopped = false;
+    const tick = async () => {
+      try {
+        const res = await fetch(`/api/bookings/${id}/payment-status`, { credentials: 'include' });
+        if (!res.ok || stopped) return;
+        const info = await res.json();
+        if (info.status === 'confirmed') {
+          setPaymentOutcome('success');
+          setStep('confirmed');
+          await onBookingCompleted();
+        } else if (!info.paymentPending) {
+          setError('The payment did not complete. You can try again.');
+          setStep('pay');
+        }
+      } catch {
+        /* keep polling */
+      }
+    };
+    const timer = setInterval(() => void tick(), 5000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [step, activeBooking, demoMode, onBookingCompleted]);
 
   const shortId = (id: string) => id.slice(-6);
 

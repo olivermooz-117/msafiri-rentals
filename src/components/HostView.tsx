@@ -4,6 +4,7 @@ import type {
   City,
   HubOption,
   MpesaTransaction,
+  Payout,
   Vehicle,
   VehicleCategory,
 } from '../types/marketplace';
@@ -34,6 +35,11 @@ export function HostView({ vehicles, hubs, transactions, onRefresh, csrfToken }:
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [tick, setTick] = useState(0);
+  const refresh = async () => {
+    await onRefresh();
+    setTick((t) => t + 1);
+  };
   const [hostVehicles, setHostVehicles] = useState<Vehicle[]>(vehicles);
   const [blockDatesMap, setBlockDatesMap] = useState<Record<string, string>>({});
 
@@ -51,10 +57,23 @@ export function HostView({ vehicles, hubs, transactions, onRefresh, csrfToken }:
       }
     })();
     return () => { cancelled = true; };
-  }, [onRefresh]);
+  }, [onRefresh, tick]);
 
-  const hostPayouts = transactions.filter((t) => t.txType === 'Host Payout B2C');
-  const totalPayoutKes = hostPayouts.reduce((sum, t) => sum + t.amountKes, 0);
+  const [payouts, setPayouts] = useState<Payout[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiRequest('/api/host/payouts');
+        if (res.ok && !cancelled) setPayouts(await res.json());
+      } catch {
+        // leave empty
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [onRefresh, transactions.length]);
+  const totalPayoutKes = payouts.filter((p) => p.status === 'paid').reduce((sum, p) => sum + p.amountKes, 0);
+  const queuedPayoutKes = payouts.filter((p) => p.status === 'queued').reduce((sum, p) => sum + p.amountKes, 0);
 
   async function handleAddVehicle(e: React.FormEvent) {
     e.preventDefault();
@@ -87,7 +106,7 @@ export function HostView({ vehicles, hubs, transactions, onRefresh, csrfToken }:
       }
       setPlateNumber('');
       setShowAddForm(false);
-      await onRefresh();
+      await refresh();
     } catch {
       setError('Network error adding vehicle.');
     } finally {
@@ -105,7 +124,7 @@ export function HostView({ vehicles, hubs, transactions, onRefresh, csrfToken }:
       headers,
       body: JSON.stringify({ date, action }),
     });
-    await onRefresh();
+    await refresh();
   }
 
   return (
@@ -134,7 +153,7 @@ export function HostView({ vehicles, hubs, transactions, onRefresh, csrfToken }:
             </p>
           </div>
           <div className="bg-white border border-[#E5E7EB] rounded-xl p-5">
-            <p className="text-xs text-[#6B7280]">Simulated Settled Payouts</p>
+            <p className="text-xs text-[#6B7280]">Paid out · Queued {formatKes(queuedPayoutKes)}</p>
             <p className="text-2xl font-semibold font-mono-tabular text-[#047857] mt-1">
               {formatKes(totalPayoutKes)}
             </p>
@@ -144,6 +163,21 @@ export function HostView({ vehicles, hubs, transactions, onRefresh, csrfToken }:
             <p className="text-2xl font-semibold text-[#111827] mt-1">Not verified</p>
           </div>
         </div>
+
+      {payouts.length > 0 && (
+        <div className="bg-white border border-[#E5E7EB] rounded-xl p-5">
+          <h2 className="text-sm font-semibold text-[#111827] mb-2">Your payouts</h2>
+          <p className="text-xs text-[#6B7280] mb-3">
+            Payouts are queued when a trip is completed. Msafiri staff send the money and mark it paid.
+          </p>
+          {payouts.map((p) => (
+            <div key={p.id} className="flex justify-between py-1.5 border-t border-[#E5E7EB] text-sm">
+              <span className="text-[#4B5563]">{p.createdAt.slice(0, 10)} · {p.status}{p.reference ? ` · ${p.reference}` : ''}</span>
+              <span className="font-mono-tabular font-medium">{formatKes(p.amountKes)}</span>
+            </div>
+          ))}
+        </div>
+      )}
 
       {showAddForm && (
         <form
@@ -321,7 +355,7 @@ export function HostView({ vehicles, hubs, transactions, onRefresh, csrfToken }:
                   <td className="py-3.5 px-4 text-xs text-[#374151]">
                     <p>{v.insuranceType}</p>
                     <p className="font-mono-tabular text-[#6B7280]">
-                      Exp {v.ntsaInspectionExpiry}
+                      Exp {String(v.ntsaInspectionExpiry).slice(0, 10)}
                     </p>
                   </td>
                   <td className="py-3.5 px-4 text-right font-mono-tabular font-medium text-[#111827]">

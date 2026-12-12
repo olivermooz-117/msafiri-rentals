@@ -53,7 +53,8 @@ async function verifiedRenterWithBooking(app: any) {
       idOrPassportNumber: '32984120',
       licenseNumber: 'NTSA-DL-994182',
       licenseIssueDate: '2019-06-14',
-      age: 30,
+      licenseExpiryDate: '2035-06-14',
+      dateOfBirth: '1994-03-02',
     });
   const latest = await query(`SELECT id FROM kyc_submissions ORDER BY submitted_at DESC LIMIT 1`);
   const kycId = latest[0]!.id;
@@ -100,7 +101,7 @@ describe('Database', () => {
       .send({
         userType: 'Kenyan Resident', fullName: 'Alice', phone: '254712345678',
         email: 'alice@example.co.ke', idOrPassportNumber: '32984120', licenseNumber: 'NTSA-DL-994182',
-        licenseIssueDate: '2019-06-14', age: 30,
+        licenseIssueDate: '2019-06-14', licenseExpiryDate: '2035-06-14', dateOfBirth: '1994-03-02',
       });
   const latest = await query(`SELECT id FROM kyc_submissions ORDER BY submitted_at DESC LIMIT 1`);
   const kycId = latest[0]!.id;
@@ -132,7 +133,7 @@ describe('Database', () => {
       .send({
         userType: 'Kenyan Resident', fullName: 'Alice', phone: '254712345678',
         email: 'alice@example.co.ke', idOrPassportNumber: '32984120', licenseNumber: 'NTSA-DL-994182',
-        licenseIssueDate: '2019-06-14', age: 30,
+        licenseIssueDate: '2019-06-14', licenseExpiryDate: '2035-06-14', dateOfBirth: '1994-03-02',
       });
   const latest = await query(`SELECT id FROM kyc_submissions ORDER BY submitted_at DESC LIMIT 1`);
   const kycId = latest[0]!.id;

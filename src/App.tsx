@@ -166,6 +166,23 @@ export default function App() {
     [authMode, loadSession]
   );
 
+  const handleQuickLogin = useCallback(
+    async (phone: string) => {
+      try {
+        await apiRequest('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ phone, password: 'DemoPass123' }),
+        });
+        await loadSession();
+        setAuthOpen(false);
+        setAuthError(null);
+      } catch {
+        setAuthError('Demo login failed. Is the API running with DEMO_MODE=true?');
+      }
+    },
+    [loadSession]
+  );
+
   const handleLogout = useCallback(async () => {
     try {
       await apiRequest('/api/auth/logout', {
@@ -687,6 +704,8 @@ export default function App() {
           mode={authMode}
           onClose={() => setAuthOpen(false)}
           onSubmit={handleAuth}
+          demoMode={demoMode}
+          onQuickLogin={handleQuickLogin}
           error={authError}
           onToggleMode={() => {
             setAuthMode((m) => (m === 'login' ? 'register' : 'login'));
@@ -707,6 +726,8 @@ interface AuthModalProps {
   mode: 'login' | 'register';
   onClose: () => void;
   onSubmit: (e: React.FormEvent) => Promise<void>;
+  demoMode: boolean;
+  onQuickLogin: (phone: string) => Promise<void>;
   error: string | null;
   onToggleMode: () => void;
   onClearError: () => void;
@@ -716,6 +737,8 @@ function AuthModal({
   mode,
   onClose,
   onSubmit,
+  demoMode,
+  onQuickLogin,
   error,
   onToggleMode,
   onClearError,
@@ -751,6 +774,29 @@ function AuthModal({
               {error}
             </div>
           )}
+          {demoMode && mode === 'login' && (
+            <div className="p-3 rounded-lg bg-[#ECFDF5] border border-[#A7F3D0]">
+              <p className="text-xs font-medium text-[#065F46] mb-2">
+                Demo mode: sign in with one click (sample data only)
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  ['Renter', '254700000001'],
+                  ['Host', '254700000002'],
+                  ['Admin', '254700000003'],
+                ].map(([label, phone]) => (
+                  <button
+                    key={phone}
+                    type="button"
+                    onClick={() => void onQuickLogin(phone)}
+                    className="px-2 py-2 text-xs font-medium text-[#065F46] bg-white border border-[#A7F3D0] rounded-lg hover:bg-[#D1FAE5]"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <form onSubmit={onSubmit} className="space-y-4">
             {mode === 'register' && (
               <>
@@ -765,19 +811,7 @@ function AuthModal({
                     className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg focus:outline-none focus:border-[#047857]"
                   />
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-medium text-[#374151] mb-1">
-                      Phone Number
-                    </label>
-                    <input
-                      name="phone"
-                      type="tel"
-                      required
-                      placeholder="0712 345 678"
-                      className="w-full px-3 py-2 text-sm border border-[#E5E7EB] rounded-lg font-mono-tabular focus:outline-none focus:border-[#047857]"
-                    />
-                  </div>
+                <div className="grid grid-cols-1 gap-4">
                   <div>
                     <label className="block text-xs font-medium text-[#374151] mb-1">
                       Email Address

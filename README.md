@@ -140,9 +140,12 @@ DEMO_MODE=true DEMO_DATABASE_URL=... npx tsx server/migrate.ts
 # 4. Start the backend
 DEMO_MODE=true DEMO_DATABASE_URL=... npm run start
 
-# 5. Start the frontend
+# 5. Start the frontend (it proxies /api to http://localhost:3000)
 npm run dev
 ```
+
+Open http://localhost:5173, click **Sign in**, and use the one-click **Renter / Host / Admin** buttons
+(demo accounts: phones `254700000001` / `254700000002` / `254700000003`, password `DemoPass123`).
 
 ### Demonstration accounts
 All accounts below exist only in the demo database and use the password `DemoPass123`.
@@ -172,7 +175,6 @@ All accounts below exist only in the demo database and use the password `DemoPas
 | GET | `/api/demo/status` | Returns `{ demoMode: true }` |
 | POST | `/api/mpesa/demo/complete-payment` | Simulate payment success/failure for an awaiting-payment booking |
 | GET | `/api/admin/bookings` | All demo bookings (super admin) |
-| GET | `/api/host/vehicles` | The authenticated host's own vehicles |
 | POST | `/api/demo/telemetry` | Record a simulated tracker event (super admin) |
 
 Outside demonstration mode (`DEMO_MODE` not `true`), all of the above return `404`, confirming demo functionality is isolated.

@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ClipboardCheck, FileText, ArrowRightLeft } from 'lucide-react';
-import type { Booking, MpesaTransaction } from '../types/marketplace';
+import type { Booking, MpesaTransaction, Payout } from '../types/marketplace';
 import { formatKes, formatShortDate } from '../utils/format';
 import { InspectionModal } from './InspectionModal';
 
@@ -23,6 +23,20 @@ export function TripsView({
     booking: Booking;
     stage: 'Pre-Trip' | 'Post-Trip';
   } | null>(null);
+
+  const [refunds, setRefunds] = useState<Payout[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/payouts/me', { credentials: 'include' });
+        if (res.ok && !cancelled) setRefunds(await res.json());
+      } catch {
+        // ignore
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [bookings]);
 
   if (bookings.length === 0) {
     return (
@@ -48,7 +62,7 @@ export function TripsView({
         <div>
           <p className="text-xs text-[#6B7280]">Renter Operations · Digital Agreements & Handover</p>
           <h1 className="text-2xl sm:text-3xl font-semibold text-[#111827] mt-1">
-            My Trips & Escrow Ledger
+            My Trips & Payments Ledger
           </h1>
         </div>
         <p className="text-sm text-[#4B5563]">
@@ -133,7 +147,7 @@ export function TripsView({
                   </p>
                 </div>
                 <div>
-                  <p className="text-xs text-[#6B7280]">Security Deposit Escrow</p>
+                  <p className="text-xs text-[#6B7280]">Security Deposit</p>
                   <p className="font-mono-tabular font-medium text-[#111827] mt-0.5">
                     {formatKes(booking.depositKes)} · {booking.depositStatus}
                   </p>
@@ -150,11 +164,19 @@ export function TripsView({
                 </div>
               </div>
 
+              {refunds.filter((r) => r.bookingId === booking.id).map((r) => (
+                <p key={r.id} className="text-xs px-3 py-2 rounded-lg bg-[#ECFDF5] text-[#065F46]">
+                  {r.kind === 'deposit_refund' ? 'Deposit refund' : 'Payment refund'} of {formatKes(r.amountKes)}:{' '}
+                  {r.status === 'queued' ? 'queued, Msafiri will send it to your M-Pesa and mark it paid' : r.status}
+                  {r.reference ? ` (ref ${r.reference})` : ''}
+                </p>
+              ))}
+
               {bookingTxs.length > 0 && (
                 <div className="pt-3 border-t border-[#E5E7EB]">
                   <p className="text-xs font-medium text-[#6B7280] mb-2 flex items-center gap-1.5">
                     <FileText className="w-3.5 h-3.5" />
-                    Safaricom M-Pesa & Escrow Receipts
+                    Safaricom M-Pesa Receipts
                   </p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                     {bookingTxs.map((tx) => (

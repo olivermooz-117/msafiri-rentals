@@ -34,6 +34,10 @@ export default defineConfig(() => {
       },
     },
     server: {
+      // Forward /api to the Express server (npm run dev:api, port 3000) so the UI works locally.
+      proxy: {
+        '/api': { target: process.env.VITE_API_PROXY ?? 'http://localhost:3000', changeOrigin: true },
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

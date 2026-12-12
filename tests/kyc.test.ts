@@ -46,7 +46,8 @@ const KYC_BODY = {
   idOrPassportNumber: '32984120',
   licenseNumber: 'NTSA-DL-994182',
   licenseIssueDate: '2019-06-14',
-  age: 30,
+  licenseExpiryDate: '2035-06-14',
+  dateOfBirth: '1994-03-02',
 };
 
 describe('KYC', () => {
@@ -71,8 +72,8 @@ describe('KYC', () => {
       .post('/api/kyc')
       .set('Cookie', cookie)
       .set('X-CSRF-Token', csrfToken)
-      .send({ ...KYC_BODY, age: 16 }); // underage
-    expect(res.status).toBe(400);
+      .send({ ...KYC_BODY, dateOfBirth: '2012-01-01' }); // underage
+    expect(res.status).toBe(422);
   });
 
   it('sensitive fields are encrypted at rest', async () => {

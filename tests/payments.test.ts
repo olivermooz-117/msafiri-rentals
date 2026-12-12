@@ -2,7 +2,6 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { createServer } from 'node:http';
 import { app } from '../server.ts';
 import { setDarajaTransportForTests } from '../server/mpesa.ts';
-import { Response as UndiciResponse } from 'undici';
 import {
   bootstrapTestDb,
   teardownTestDb,
@@ -22,14 +21,14 @@ function installMockDarajaTransport() {
     const url = String(input);
 
     if (url.includes('/oauth/v1/generate')) {
-      return new UndiciResponse(JSON.stringify({
+      return new Response(JSON.stringify({
         access_token: 'test-access-token',
         expires_in: '3600',
       }), { status: 200 });
     }
 
     if (url.includes('/mpesa/stkpush/v1/processrequest')) {
-      return new UndiciResponse(JSON.stringify({
+      return new Response(JSON.stringify({
         MerchantRequestID: 'merchant-test-123',
         CheckoutRequestID: 'ws_CO_test_123',
         ResponseCode: '0',
@@ -43,7 +42,7 @@ function installMockDarajaTransport() {
         ? JSON.parse(init.body)
         : {};
 
-      return new UndiciResponse(JSON.stringify({
+      return new Response(JSON.stringify({
         ResponseCode: '0',
         ResponseDescription: 'Query accepted',
         MerchantRequestID: 'merchant-test-123',
@@ -100,7 +99,8 @@ async function verifiedRenterWithBooking(app: any) {
       idOrPassportNumber: '32984120',
       licenseNumber: 'NTSA-DL-994182',
       licenseIssueDate: '2019-06-14',
-      age: 30,
+      licenseExpiryDate: '2035-06-14',
+      dateOfBirth: '1994-03-02',
     });
   const latest = await query(`SELECT id FROM kyc_submissions ORDER BY submitted_at DESC LIMIT 1`);
   const kycId = latest[0]!.id;
@@ -247,6 +247,40 @@ describe('Payments', () => {
     );
 
     expect(booking!.status).toBe('awaiting_payment');
+  });
+
+  it('payment-status polling settles a paid booking even if the callback never arrives', async () => {
+    const { agent, cookie, bookingId } = await verifiedRenterWithBooking(app);
+    const res = await agent.get(`/api/bookings/${bookingId}/payment-status`).set('Cookie', cookie);
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('confirmed');
+    expect(res.body.paymentPending).toBe(false);
+  });
+
+  it('payment-status polling does not confirm when Safaricom says the payment failed', async () => {
+    const { agent, cookie, bookingId } = await verifiedRenterWithBooking(app);
+    queryResultCode = '1032';
+    const res = await agent.get(`/api/bookings/${bookingId}/payment-status`).set('Cookie', cookie);
+    expect(res.body.status).toBe('awaiting_payment');
+    expect(res.body.paymentPending).toBe(false);
+  });
+
+  it('a verified payment arriving after the booking was cancelled queues a refund instead of confirming', async () => {
+    const { checkoutRequestId, bookingId } = await verifiedRenterWithBooking(app);
+    await query(`UPDATE bookings SET status = 'cancelled' WHERE id = $1`, [bookingId]);
+    const res = await request(app).post('/api/mpesa/callback').send({
+      Body: { stkCallback: { MerchantRequestID: 'merchant-test-123', CheckoutRequestID: checkoutRequestId, ResultCode: 0, ResultDesc: 'ok' } },
+    });
+    expect(res.status).toBe(200);
+    const b = await queryOne<{ status: string }>(`SELECT status FROM bookings WHERE id = $1`, [bookingId]);
+    expect(b!.status).toBe('cancelled');
+    const refunds = await query<{ kind: string; status: string }>(`SELECT kind, status FROM payouts WHERE booking_id = $1`, [bookingId]);
+    expect(refunds).toEqual([{ kind: 'payment_refund', status: 'queued' }]);
+    // Safaricom retries the callback: no second refund.
+    await request(app).post('/api/mpesa/callback').send({
+      Body: { stkCallback: { MerchantRequestID: 'merchant-test-123', CheckoutRequestID: checkoutRequestId, ResultCode: 0, ResultDesc: 'ok' } },
+    });
+    expect((await query(`SELECT 1 FROM payouts WHERE booking_id = $1`, [bookingId])).length).toBe(1);
   });
 
   it('STK push alone does not mark booking settled', async () => {

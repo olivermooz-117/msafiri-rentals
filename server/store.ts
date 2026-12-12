@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import type { PoolClient } from 'pg';
+import { normalizeMsisdn } from './mpesa.ts';
 import { compare, hash } from 'bcryptjs';
 import { encryptField, decryptField } from './crypto.ts';
 import {
@@ -17,6 +19,7 @@ import type {
   InspectionChecklist,
   KycSubmission,
   MpesaTransaction,
+  Payout,
   PlatformSettings,
   User,
   UserRole,
@@ -38,6 +41,17 @@ function rowToUser(row: any): User {
   };
 }
 
+function dateOnly(v: unknown): string | undefined {
+  if (v === null || v === undefined || v === '') return undefined;
+  if (v instanceof Date) {
+    const y = v.getFullYear();
+    const m = String(v.getMonth() + 1).padStart(2, '0');
+    const d = String(v.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return String(v).slice(0, 10);
+}
+
 function rowToKyc(row: any): KycSubmission {
   return {
     id: row.id,
@@ -48,9 +62,11 @@ function rowToKyc(row: any): KycSubmission {
     email: row.email,
     idOrPassportNumber: row.id_or_passport_number,
     licenseNumber: row.license_number,
-    licenseIssueDate: String(row.license_issue_date),
+    licenseIssueDate: dateOnly(row.license_issue_date) ?? '',
+    licenseExpiryDate: dateOnly(row.license_expiry_date),
+    dateOfBirth: dateOnly(row.date_of_birth),
     yearsExperience: row.years_experience,
-    age: row.age,
+    age: row.age ?? 0,
     kraPin: row.kra_pin,
     idpNumber: row.idp_number,
     status: row.status,
@@ -138,6 +154,7 @@ function rowToBooking(row: any): Booking {
     platformCommissionKes: row.platform_commission_kes,
     totalChargedKes: row.total_charged_kes,
     depositStatus: row.deposit_status,
+    depositDeductionKes: row.deposit_deduction_kes ?? 0,
     status: row.status,
     createdAt: row.created_at,
   };
@@ -275,6 +292,8 @@ export async function createKyc(
     idOrPassportNumber: string;
     licenseNumber: string;
     licenseIssueDate: string;
+    licenseExpiryDate?: string;
+    dateOfBirth?: string;
     age: number;
     yearsExperience: number;
     kraPin?: string;
@@ -284,8 +303,9 @@ export async function createKyc(
   const row = await queryOne<KycSubmission>(
     `INSERT INTO kyc_submissions
       (user_id, user_type, full_name, phone, email, id_or_passport_number,
-       license_number, license_issue_date, age, years_experience, kra_pin, idp_number)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       license_number, license_issue_date, age, years_experience, kra_pin, idp_number,
+       license_expiry_date, date_of_birth)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
      RETURNING *`,
     [
       input.userId,
@@ -300,6 +320,8 @@ export async function createKyc(
       input.yearsExperience,
       input.kraPin ? encryptField(input.kraPin.trim().toUpperCase()) : null,
       input.idpNumber ? encryptField(input.idpNumber.trim().toUpperCase()) : null,
+      input.licenseExpiryDate ?? null,
+      input.dateOfBirth ?? null,
     ]
   );
   return rowToKyc(row!);
@@ -371,9 +393,23 @@ export async function getHubs(): Promise<HubOption[]> {
 
 // ---------- Vehicles ----------
 
+/** Attach upcoming host-blocked dates so calendars and the host dashboard can show them. */
+async function withBlockedDates(vehicles: Vehicle[]): Promise<Vehicle[]> {
+  if (vehicles.length === 0) return vehicles;
+  const blocks = await query<{ vehicle_id: string; d: string }>(
+    `SELECT vehicle_id, to_char(blocked_date, 'YYYY-MM-DD') AS d
+     FROM vehicle_availability_blocks
+     WHERE vehicle_id = ANY($1::uuid[]) AND blocked_date >= CURRENT_DATE - 1
+     ORDER BY blocked_date`,
+    [vehicles.map((v) => v.id)]
+  );
+  for (const v of vehicles) v.blockedDates = blocks.filter((b) => b.vehicle_id === v.id).map((b) => b.d);
+  return vehicles;
+}
+
 export async function getVehicles(): Promise<Vehicle[]> {
   const rows = await query<Vehicle>('SELECT * FROM vehicles WHERE is_active = TRUE ORDER BY city, make, model');
-  return rows.map(rowToVehicle);
+  return withBlockedDates(rows.map(rowToVehicle));
 }
 
 export async function getVehiclesByHost(hostId: string): Promise<Vehicle[]> {
@@ -381,12 +417,14 @@ export async function getVehiclesByHost(hostId: string): Promise<Vehicle[]> {
     'SELECT * FROM vehicles WHERE host_id = $1 ORDER BY is_active DESC, created_at DESC',
     [hostId]
   );
-  return rows.map(rowToVehicle);
+  return withBlockedDates(rows.map(rowToVehicle));
 }
 
 export async function getVehicleById(id: string): Promise<Vehicle | null> {
   const row = await queryOne<Vehicle>('SELECT * FROM vehicles WHERE id = $1', [id]);
-  return row ? rowToVehicle(row) : null;
+  if (!row) return null;
+  const [v] = await withBlockedDates([rowToVehicle(row)]);
+  return v;
 }
 
 export async function createVehicle(
@@ -822,3 +860,135 @@ export type {
   GpsTelemetryEvent,
   PlatformSettings,
 } from '../src/types/marketplace.ts';
+
+
+// ---------- Money lifecycle: payouts, refunds, trip completion ----------
+
+function rowToPayout(r: any): Payout {
+  return {
+    id: r.id, bookingId: r.booking_id, kind: r.kind, payeePhone: r.payee_phone,
+    amountKes: r.amount_kes, status: r.status, reference: r.reference ?? undefined,
+    note: r.note ?? undefined, createdAt: r.created_at,
+  };
+}
+
+/** Queue money owed to someone. Idempotent: a second identical call does nothing. */
+export async function queuePayout(
+  client: PoolClient,
+  p: { bookingId: string; kind: Payout['kind']; phone: string; amountKes: number; sourceTxId?: string; note?: string }
+): Promise<void> {
+  if (p.amountKes <= 0) return;
+  await client.query(
+    `INSERT INTO payouts (booking_id, kind, source_tx_id, payee_phone, amount_kes, note)
+     VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
+    [p.bookingId, p.kind, p.sourceTxId ?? null, normalizeMsisdn(p.phone), p.amountKes, p.note ?? null]
+  );
+}
+
+async function auditIn(client: PoolClient, action: string, targetId: string, details?: string, actorId?: string, actorRole?: string) {
+  await client.query(
+    `INSERT INTO audit_logs (action, actor_id, actor_role, target_type, target_id, details)
+     VALUES ($1,$2,$3,'booking',$4,$5)`,
+    [action, actorId ?? null, actorRole ?? null, targetId, details ?? null]
+  );
+}
+
+/**
+ * Close a trip: queue the host's earnings and the renter's deposit refund, and mark the
+ * booking completed. `deductionKes` (from a resolved dispute) moves from the deposit to the host.
+ */
+export async function finishTrip(
+  client: PoolClient,
+  b: any,
+  deductionKes: number,
+  actor: { id: string; role: string },
+  action: string
+): Promise<void> {
+  const host = await client.query('SELECT u.phone FROM users u JOIN vehicles v ON v.host_id = u.id WHERE v.id = $1', [b.vehicle_id]);
+  const rentalGross = b.base_subtotal_kes + b.chauffeur_fee_kes + b.relocation_fee_kes + (b.delivery_fee_kes ?? 0);
+  const hostNet = rentalGross - b.platform_commission_kes + deductionKes;
+  const refund = b.security_deposit_kes - deductionKes;
+  if (host.rows[0]?.phone) {
+    await queuePayout(client, { bookingId: b.id, kind: 'host_payout', phone: host.rows[0].phone, amountKes: hostNet });
+  }
+  await queuePayout(client, { bookingId: b.id, kind: 'deposit_refund', phone: b.renter_phone, amountKes: refund });
+  await client.query(
+    `UPDATE bookings SET status = 'completed', completed_at = NOW(), deposit_deduction_kes = $2, deposit_status = $3 WHERE id = $1`,
+    [b.id, deductionKes, deductionKes > 0 ? 'claimed' : 'pending']
+  );
+  await auditIn(client, action, b.id, deductionKes ? `deduction ${deductionKes}` : undefined, actor.id, actor.role);
+}
+
+export async function resolveDispute(
+  bookingId: string, deductionKes: number, notes: string, actor: { id: string; role: string }
+): Promise<void> {
+  await withTransaction(async (client) => {
+    const r = await client.query('SELECT * FROM bookings WHERE id = $1 FOR UPDATE', [bookingId]);
+    const b = r.rows[0];
+    if (!b) throw new Error('BOOKING_NOT_FOUND');
+    if (b.status !== 'disputed') throw new Error('WRONG_STATE');
+    if (deductionKes < 0 || deductionKes > b.security_deposit_kes) throw new Error('BAD_DEDUCTION');
+    await finishTrip(client, b, deductionKes, actor, 'dispute.resolved');
+    if (notes) await auditIn(client, 'dispute.notes', bookingId, notes, actor.id, actor.role);
+  });
+}
+
+export async function getPayouts(filter: { hostId?: string } = {}): Promise<Payout[]> {
+  if (filter.hostId) {
+    const rows = await query<any>(
+      `SELECT p.* FROM payouts p JOIN bookings b ON b.id = p.booking_id JOIN vehicles v ON v.id = b.vehicle_id
+       WHERE v.host_id = $1 AND p.kind = 'host_payout' ORDER BY p.created_at DESC`,
+      [filter.hostId]
+    );
+    return rows.map(rowToPayout);
+  }
+  return (await query<any>('SELECT * FROM payouts ORDER BY created_at DESC LIMIT 500')).map(rowToPayout);
+}
+
+export async function getPayoutsForRenter(renterId: string): Promise<Payout[]> {
+  const rows = await query<any>(
+    `SELECT p.* FROM payouts p JOIN bookings b ON b.id = p.booking_id
+     WHERE b.renter_id = $1 AND p.kind IN ('deposit_refund','payment_refund') ORDER BY p.created_at DESC`,
+    [renterId]
+  );
+  return rows.map(rowToPayout);
+}
+
+export async function updatePayoutStatus(
+  id: string, status: 'paid' | 'failed' | 'cancelled', reference: string | undefined, actor: { id: string; role: string }
+): Promise<Payout | null> {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return null;
+  const row = await queryOne<any>(
+    `UPDATE payouts SET status = $2, reference = COALESCE($3, reference), updated_at = NOW()
+     WHERE id = $1 AND status = 'queued' RETURNING *`,
+    [id, status, reference ?? null]
+  );
+  if (row && status === 'paid' && row.kind === 'deposit_refund') {
+    // Money has actually been sent back: only now is the deposit released.
+    await query(
+      `UPDATE bookings SET deposit_status = 'released' WHERE id = $1 AND deposit_status = 'pending'`,
+      [row.booking_id]
+    );
+  }
+  if (row) {
+    await createAuditLog({ action: `payout.${status}`, actorId: actor.id, actorRole: actor.role, targetType: 'payout', targetId: id, details: reference });
+  }
+  return row ? rowToPayout(row) : null;
+}
+
+/** Cancel bookings that were never paid for, freeing their dates. */
+export async function expireUnpaidBookings(timeoutMinutes: number): Promise<string[]> {
+  const rows = await query<{ id: string }>(
+    `UPDATE bookings SET status = 'cancelled', deposit_status = 'released'
+     WHERE status = 'awaiting_payment' AND created_at < NOW() - make_interval(mins => $1::int)
+     RETURNING id`,
+    [Math.max(1, Math.floor(timeoutMinutes))]
+  );
+  for (const row of rows) {
+    await createAuditLog({
+      action: 'booking.payment_timeout_cancelled', targetType: 'booking', targetId: row.id,
+      details: `Pending payment older than ${timeoutMinutes} minutes`,
+    });
+  }
+  return rows.map((r) => r.id);
+}

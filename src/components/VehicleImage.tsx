@@ -3,12 +3,16 @@ import { Car } from 'lucide-react';
 import demioImage from '../assets/images/car_mazda_demio_1796819600521.jpg';
 import rav4Image from '../assets/images/car_toyota_rav4_1796819601101.jpg';
 import hiaceImage from '../assets/images/car_toyota_hiace_van_1796819601488.jpg';
+import landCruiserImage from '../assets/images/car_land_cruiser_safari_1796819601459.jpg';
+import axioImage from '../assets/images/car_toyota_axio_1796819601141.jpg';
 
 const localImageAliases: Record<string, string> = {
   '/img/demio.jpg': demioImage,
   '/img/car_mazda_demio_1796819600521.jpg': demioImage,
   '/img/car_toyota_rav4_1796819601101.jpg': rav4Image,
   '/img/car_toyota_hiace_van_1796819601488.jpg': hiaceImage,
+  '/img/car_land_cruiser_safari_1796819601459.jpg': landCruiserImage,
+  '/img/car_toyota_axio_1796819601141.jpg': axioImage,
 };
 
 interface VehicleImageProps {
