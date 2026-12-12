@@ -6,7 +6,7 @@ import helmet from 'helmet';
 import cors from 'cors';
 import { randomBytes } from 'node:crypto';
 import { validateEncryptionKey } from './server/crypto.ts';
-import authRoutes from './server/auth.ts';
+import authRoutes, { safeEqual } from './server/auth.ts';
 import { runMigrations } from './server/migrate.ts';
 import { query, withTransaction } from './server/db.ts';
 import { createRequire } from 'node:module';
@@ -36,6 +36,13 @@ import {
   createUser,
   countSuperAdmins,
   createKyc,
+  queuePayout,
+  finishTrip,
+  resolveDispute,
+  getPayouts,
+  getPayoutsForRenter,
+  updatePayoutStatus,
+  expireUnpaidBookings,
   getKycsByUser,
   getKycById,
   getAllKycs,
@@ -82,6 +89,8 @@ import {
   settingsPatchSchema,
   mpesaStkPushSchema,
   gpsTelemetrySchema,
+  disputeResolveSchema,
+  payoutUpdateSchema,
 } from './server/validation.ts';
 
 const MAX_RENTAL_DAYS = 90;
@@ -99,6 +108,16 @@ function parseDateOnly(value: string): Date | null {
   }
 
   return date;
+}
+
+/** Whole years from one YYYY-MM-DD date to another (birthday-aware). */
+function yearsBetween(fromIso: string, toIso: string): number {
+  const f = parseDateOnly(fromIso);
+  const t = parseDateOnly(toIso);
+  if (!f || !t) return 0;
+  let years = t.getUTCFullYear() - f.getUTCFullYear();
+  if (t.getUTCMonth() < f.getUTCMonth() || (t.getUTCMonth() === f.getUTCMonth() && t.getUTCDate() < f.getUTCDate())) years -= 1;
+  return Math.max(0, years);
 }
 
 function todayInNairobi(): string {
@@ -341,27 +360,41 @@ app.post(
       idOrPassportNumber: string;
       licenseNumber: string;
       licenseIssueDate: string;
-      age: number;
+      licenseExpiryDate: string;
+      dateOfBirth: string;
       kraPin?: string;
       idpNumber?: string;
     };
     const settings = await getSettings();
+    const today = todayInNairobi();
 
-    const issued = new Date(input.licenseIssueDate);
-    const now = new Date();
-    const yearsExperience = Math.max(
-      0,
-      Math.floor((now.getTime() - issued.getTime()) / (1000 * 60 * 60 * 24 * 365.25))
-    );
-    const parsedAge = Number(input.age ?? 25);
+    // Age and experience are derived from real dates, never typed in by the user.
+    const age = yearsBetween(input.dateOfBirth, today);
+    const yearsExperience = yearsBetween(input.licenseIssueDate, today);
 
+    if (input.dateOfBirth > today || age > 100) {
+      res.status(422).json({ error: 'Date of birth is not valid.' });
+      return;
+    }
+    if (age < 18) {
+      res.status(422).json({ error: 'You must be at least 18 to use Msafiri.' });
+      return;
+    }
+    if (input.licenseIssueDate > today) {
+      res.status(422).json({ error: 'License issue date cannot be in the future.' });
+      return;
+    }
+    if (input.licenseExpiryDate < today) {
+      res.status(422).json({ error: 'Your driving license has expired.' });
+      return;
+    }
     if (yearsExperience < settings.minLicenseYears) {
       res.status(422).json({
         error: `NTSA compliance requires at least ${settings.minLicenseYears} years of active driving license history (found ${yearsExperience} yrs).`,
       });
       return;
     }
-    if (parsedAge < settings.minSelfDriveAgeEconomy) {
+    if (age < settings.minSelfDriveAgeEconomy) {
       res.status(422).json({
         error: `Minimum self-drive age in Kenya is ${settings.minSelfDriveAgeEconomy} years.`,
       });
@@ -377,7 +410,9 @@ app.post(
       idOrPassportNumber: input.idOrPassportNumber,
       licenseNumber: input.licenseNumber,
       licenseIssueDate: input.licenseIssueDate,
-      age: parsedAge,
+      licenseExpiryDate: input.licenseExpiryDate,
+      dateOfBirth: input.dateOfBirth,
+      age,
       yearsExperience,
       kraPin: input.kraPin,
       idpNumber: input.idpNumber,
@@ -452,8 +487,16 @@ app.post(
   requireCsrf,
   validationMiddleware(vehicleSchema),
   asyncHandler(async (req: AuthenticatedRequest, res) => {
-    const vehicle = await createVehicle(req.body as any, req.user!.id);
-    res.status(201).json(vehicle);
+    try {
+      const vehicle = await createVehicle(req.body as any, req.user!.id);
+      res.status(201).json(vehicle);
+    } catch (err) {
+      if ((err as { code?: string }).code === '23505') {
+        res.status(409).json({ error: 'A vehicle with that plate number is already registered.' });
+        return;
+      }
+      throw err;
+    }
   })
 );
 
@@ -611,12 +654,24 @@ app.post(
         res.status(422).json({ error: 'Self-Drive requires a Verified KYC record.' });
         return;
       }
-      if (kyc.age < vehicle.minAge) {
-        res.status(422).json({ error: `${vehicle.model} requires minimum renter age ${vehicle.minAge} for Self-Drive.` });
+      if (!kyc.dateOfBirth || !kyc.licenseExpiryDate) {
+        res.status(422).json({ error: 'Your KYC record is missing date of birth or licence expiry. Please submit it again.' });
         return;
       }
-      if (kyc.yearsExperience < vehicle.minLicenseYears) {
-        res.status(422).json({ error: `${vehicle.model} requires at least ${vehicle.minLicenseYears} years licensed driving experience.` });
+      // The stricter of the vehicle's own rule and the platform floor applies.
+      const categoryFloor = vehicle.category === '4x4 Safari' ? settings.minSelfDriveAge4x4 : settings.minSelfDriveAgeEconomy;
+      const requiredAge = Math.max(vehicle.minAge, categoryFloor);
+      const requiredYears = Math.max(vehicle.minLicenseYears, settings.minLicenseYears);
+      if (yearsBetween(kyc.dateOfBirth, startDate) < requiredAge) {
+        res.status(422).json({ error: `${vehicle.model} requires minimum renter age ${requiredAge} for Self-Drive.` });
+        return;
+      }
+      if (yearsBetween(kyc.licenseIssueDate, startDate) < requiredYears) {
+        res.status(422).json({ error: `${vehicle.model} requires at least ${requiredYears} years licensed driving experience.` });
+        return;
+      }
+      if (kyc.licenseExpiryDate < endDate) {
+        res.status(422).json({ error: 'Your driving licence expires before the end of the rental.' });
         return;
       }
     }
@@ -695,6 +750,130 @@ function queryOne<T = unknown>(sql: string, params: unknown[] = []): Promise<T |
 }
 
 
+
+// ---------- Payment verification (shared by the callback and the status poll) ----------
+// A payment is only ever settled after Safaricom itself confirms it via STK Query.
+const TERMINAL_FAILURE_CODES = new Set(['1', '1032', '1037', '2001']);
+const UNCONFIRMED_PUSH_GRACE_MS = 3 * 60 * 1000;
+
+async function verifyAndSettle(transaction: {
+  id: string;
+  booking_id: string;
+  amount_kes: number;
+  merchant_request_id: string | null;
+  checkout_request_id: string | null;
+}): Promise<{ httpStatus: number; body: Record<string, unknown> }> {
+  const checkoutRequestId = transaction.checkout_request_id!;
+  let verification;
+  try {
+    verification = await stkQuery(checkoutRequestId);
+  } catch {
+    // Cannot verify right now: keep it pending, never settle on the callback alone.
+    return {
+      httpStatus: 503,
+      body: { error: 'Safaricom payment verification is temporarily unavailable. Payment remains pending.' },
+    };
+  }
+
+  if (
+    verification.checkoutRequestId !== checkoutRequestId ||
+    verification.merchantRequestId !== transaction.merchant_request_id
+  ) {
+    return { httpStatus: 403, body: { error: 'Independent Safaricom verification did not match the transaction.' } };
+  }
+
+  const resultCode = verification.resultCode;
+  if (resultCode !== '0') {
+    if (!TERMINAL_FAILURE_CODES.has(resultCode)) {
+      return { httpStatus: 202, body: { received: true, verified: false, status: 'pending', resultCode } };
+    }
+    await query(
+      `UPDATE mpesa_transactions
+       SET status = 'failed', result_code = $1, result_desc = $2, updated_at = NOW()
+       WHERE id = $3 AND status = 'pending_stk'`,
+      [Number(resultCode), verification.resultDescription, transaction.id]
+    );
+    return { httpStatus: 200, body: { received: true, success: false, status: 'failed', resultCode } };
+  }
+
+  const settlement = await withTransaction(async (client) => {
+    const lockedTransaction = await client.query('SELECT * FROM mpesa_transactions WHERE id = $1 FOR UPDATE', [transaction.id]);
+    const tx = lockedTransaction.rows[0];
+    if (!tx) return { confirmed: false, duplicate: true, reason: 'transaction_missing' };
+    if (tx.status !== 'pending_stk') return { confirmed: false, duplicate: true, reason: 'already_processed' };
+
+    const lockedBooking = await client.query('SELECT * FROM bookings WHERE id = $1 FOR UPDATE', [tx.booking_id]);
+    if (!lockedBooking.rows.length) throw new Error('PAYMENT_BOOKING_NOT_FOUND');
+    const booking = lockedBooking.rows[0];
+
+    await client.query(
+      `UPDATE mpesa_transactions SET status = 'settled', result_code = 0, result_desc = $1, updated_at = NOW() WHERE id = $2`,
+      [verification.resultDescription, tx.id]
+    );
+
+    const amountMatches = Number(tx.amount_kes) === Number(booking.total_charged_kes);
+    if (!amountMatches || booking.status !== 'awaiting_payment') {
+      // Money arrived but cannot be applied to this booking: queue it for refund.
+      await queuePayout(client, {
+        bookingId: booking.id, kind: 'payment_refund', phone: tx.msisdn, amountKes: tx.amount_kes,
+        sourceTxId: tx.id,
+        note: !amountMatches ? 'Paid amount did not match booking total' : 'Payment arrived after the booking expired or was cancelled',
+      });
+      await client.query(
+        `INSERT INTO audit_logs (action, target_type, target_id, details) VALUES ($1,'booking',$2,$3)`,
+        ['mpesa.payment.refund_queued', booking.id, !amountMatches ? 'Verified payment amount does not match booking total.' : 'Verified payment arrived after booking state changed.']
+      );
+      return { confirmed: false, duplicate: false, reason: !amountMatches ? 'amount_mismatch' : 'booking_state_changed' };
+    }
+
+    // The deposit is NOT labelled "held in escrow": no custody integration exists. It stays 'pending'
+    // until the trip ends, when a refund (or deduction) is queued for an admin to pay out.
+    await client.query(
+      `UPDATE bookings SET status = 'confirmed',
+         deposit_status = CASE WHEN security_deposit_kes > 0 THEN 'pending' ELSE 'released' END
+       WHERE id = $1`,
+      [booking.id]
+    );
+    await client.query(
+      `INSERT INTO audit_logs (action, target_type, target_id, details) VALUES ('booking.confirmed','booking',$1,$2)`,
+      [booking.id, `Independently verified Safaricom payment ${checkoutRequestId}`]
+    );
+    return { confirmed: true, duplicate: false, reason: 'verified' };
+  });
+
+  return {
+    httpStatus: 200,
+    body: { received: true, success: settlement.confirmed, duplicate: settlement.duplicate, reason: settlement.reason, checkoutRequestId },
+  };
+}
+
+/**
+ * Bring a booking's pending payment attempts up to date: ask Safaricom about each one, and give up on
+ * attempts whose push was never confirmed (so the renter is not locked out of retrying).
+ */
+async function reconcileBookingPayments(bookingId: string): Promise<void> {
+  const pending = await query<any>(
+    `SELECT id, booking_id, amount_kes, merchant_request_id, checkout_request_id,
+            EXTRACT(EPOCH FROM (NOW() - created_at)) * 1000 AS age_ms
+     FROM mpesa_transactions WHERE booking_id = $1 AND status = 'pending_stk'`,
+    [bookingId]
+  );
+  for (const tx of pending) {
+    if (!tx.checkout_request_id) {
+      if (Number(tx.age_ms) > UNCONFIRMED_PUSH_GRACE_MS) {
+        await query(
+          `UPDATE mpesa_transactions SET status = 'failed', result_desc = 'STK push was never confirmed; attempt closed.', updated_at = NOW()
+           WHERE id = $1 AND status = 'pending_stk'`,
+          [tx.id]
+        );
+      }
+      continue;
+    }
+    if (isDemo || !darajaConfigured()) continue; // demo payments are completed explicitly
+    await verifyAndSettle(tx);
+  }
+}
+
 // ---------- M-Pesa STK push ----------
 app.post(
   '/api/mpesa/stk-push',
@@ -715,7 +894,7 @@ app.post(
       return;
     }
 
-    if (!darajaConfigured()) {
+    if (!isDemo && !darajaConfigured()) {
       res.status(503).json({
         error: 'M-Pesa payments are not currently configured.',
       });
@@ -758,6 +937,14 @@ app.post(
     }
 
     const amountKes = booking.totalChargedKes;
+
+    // Settle or close stale attempts first so a lost callback never locks the renter out.
+    await reconcileBookingPayments(booking.id);
+    const refreshed = await getBookingById(booking.id);
+    if (refreshed && refreshed.status !== 'awaiting_payment') {
+      res.status(409).json({ error: 'This booking has already been paid or is no longer payable.', booking: refreshed });
+      return;
+    }
 
     // Reserve one payment attempt per booking before contacting Safaricom.
     // The database transaction prevents simultaneous STK requests.
@@ -1030,10 +1217,6 @@ app.get(
   requireAuth,
   requireHost,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
-    if (!isDemo) {
-      res.status(404).json({ error: 'Not available outside demonstration mode.' });
-      return;
-    }
     const vehicles = await getVehiclesByHost(req.session.userId!);
     res.json(vehicles);
   })
@@ -1166,6 +1349,10 @@ app.post(
         if (currentBooking.status !== 'confirmed') {
           throw new AppError('A pre-trip inspection requires a confirmed booking.', 422);
         }
+        // Handover opens on the start date (demo mode and ALLOW_EARLY_HANDOVER=true skip this).
+        if (!isDemo && process.env.ALLOW_EARLY_HANDOVER !== 'true' && todayInNairobi() < String(currentBooking.start_date).slice(0, 10)) {
+          throw new AppError(`The trip starts on ${String(currentBooking.start_date).slice(0, 10)}; handover opens that day.`, 409);
+        }
       } else {
         // post_trip: must be active_trip and have a pre_trip inspection.
         if (currentBooking.status !== 'active_trip') {
@@ -1174,12 +1361,15 @@ app.post(
             422
           );
         }
-        const preTrip = await client.query<{ id: string }>(
-          `SELECT id FROM inspection_checklists WHERE booking_id = $1 AND stage = 'pre_trip'`,
+        const preTrip = await client.query<{ id: string; odometer_km: number }>(
+          `SELECT id, odometer_km FROM inspection_checklists WHERE booking_id = $1 AND stage = 'pre_trip'`,
           [booking.id]
         );
         if (preTrip.rows.length === 0) {
           throw new AppError('A post-trip inspection requires a prior pre-trip inspection record.', 422);
+        }
+        if (payload.odometerKm < preTrip.rows[0].odometer_km) {
+          throw new AppError('Return odometer cannot be lower than the starting odometer.', 400);
         }
       }
 
@@ -1202,24 +1392,24 @@ app.post(
         ]
       );
 
-      let newStatus: string;
-      let newDeposit: string;
-
+      const actor = { id: req.session.userId!, role: req.session.role! };
       if (stageDb === 'pre_trip') {
-        // F2: canonical database status value.
-        newStatus = 'active_trip';
-        newDeposit = currentBooking.deposit_status;
+        await client.query(`UPDATE bookings SET status = 'active_trip' WHERE id = $1`, [booking.id]);
+        await client.query(
+          `INSERT INTO audit_logs (action, actor_id, actor_role, target_type, target_id) VALUES ('trip.started',$1,$2,'booking',$3)`,
+          [actor.id, actor.role, booking.id]
+        );
+      } else if (damageReported) {
+        // Only the explicit damage flag opens a dispute; free text never decides anything.
+        await client.query(`UPDATE bookings SET status = 'disputed' WHERE id = $1`, [booking.id]);
+        await client.query(
+          `INSERT INTO audit_logs (action, actor_id, actor_role, target_type, target_id, details) VALUES ('trip.disputed',$1,$2,'booking',$3,$4)`,
+          [actor.id, actor.role, booking.id, damageNotes]
+        );
       } else {
-        // F4: deposit stays pending regardless of damage. Damage text alone never triggers a
-        // dispute; only an explicitly reported damageRecord transitions to disputed.
-        newDeposit = 'pending';
-        newStatus = damageReported ? 'disputed' : 'completed';
+        // Clean return: queue the deposit refund and the host's earnings (idempotent).
+        await finishTrip(client, currentBooking, 0, actor, 'trip.completed');
       }
-
-      await client.query(
-        'UPDATE bookings SET status = $1, deposit_status = $2 WHERE id = $3',
-        [newStatus, newDeposit, booking.id]
-      );
     });
 
     const updated = await getBookingById(booking.id);
@@ -1314,180 +1504,81 @@ app.post(
       return;
     }
 
-    let verification;
+    const outcome = await verifyAndSettle(transaction);
+    res.status(outcome.httpStatus).json(outcome.body);
+  })
+);
 
+
+// Renter polls this after the STK push: it asks Safaricom directly, so payment is confirmed
+// even if the callback never reaches the server.
+app.get(
+  '/api/bookings/:id/payment-status',
+  requireAuth,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const booking = await getBookingById(req.params.id);
+    const owner = booking
+      ? await queryOne<{ renter_id: string }>('SELECT renter_id FROM bookings WHERE id = $1', [booking.id])
+      : null;
+    if (!booking || !owner || owner.renter_id !== req.session.userId) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    await reconcileBookingPayments(booking.id);
+    const fresh = (await getBookingById(booking.id))!;
+    const pending = await queryOne<{ id: string }>(
+      `SELECT id FROM mpesa_transactions WHERE booking_id = $1 AND status = 'pending_stk' LIMIT 1`,
+      [booking.id]
+    );
+    res.json({ bookingId: fresh.id, status: fresh.status, depositStatus: fresh.depositStatus, paymentPending: Boolean(pending) });
+  })
+);
+
+app.get('/api/host/payouts', requireHost, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  res.json(await getPayouts({ hostId: req.session.userId! }));
+}));
+
+app.get('/api/payouts/me', requireAuth, asyncHandler(async (req: AuthenticatedRequest, res) => {
+  res.json(await getPayoutsForRenter(req.session.userId!));
+}));
+
+app.get('/api/admin/payouts', requireAdmin, asyncHandler(async (_req, res) => {
+  res.json(await getPayouts());
+}));
+
+// Msafiri QUEUES money to pay out; it does not send it. After paying (M-Pesa/bank), an admin marks it paid.
+app.patch(
+  '/api/admin/payouts/:id',
+  requireAdmin,
+  requireCsrf,
+  validationMiddleware(payoutUpdateSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { status, reference } = req.body as { status: 'paid' | 'failed' | 'cancelled'; reference?: string };
+    const updated = await updatePayoutStatus(req.params.id, status, reference, { id: req.session.userId!, role: req.session.role! });
+    if (!updated) {
+      res.status(404).json({ error: 'Payout not found or already processed.' });
+      return;
+    }
+    res.json(updated);
+  })
+);
+
+app.post(
+  '/api/admin/bookings/:id/resolve-dispute',
+  requireAdmin,
+  requireCsrf,
+  validationMiddleware(disputeResolveSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const { deductionKes, notes } = req.body as { deductionKes: number; notes: string };
     try {
-      verification = await stkQuery(checkoutRequestId);
-    } catch {
-      // If Safaricom cannot independently verify the payment,
-      // keep it pending. Never settle based only on the callback.
-      res.status(503).json({
-        error: 'Safaricom payment verification is temporarily unavailable. Payment remains pending.',
-      });
-      return;
+      await resolveDispute(req.params.id, deductionKes, notes, { id: req.session.userId!, role: req.session.role! });
+    } catch (err: any) {
+      if (err?.message === 'BOOKING_NOT_FOUND' || err?.code === '22P02') { res.status(404).json({ error: 'Booking not found.' }); return; }
+      if (err?.message === 'WRONG_STATE') { res.status(409).json({ error: 'Only disputed bookings can be resolved.' }); return; }
+      if (err?.message === 'BAD_DEDUCTION') { res.status(400).json({ error: 'Deduction must be between 0 and the security deposit.' }); return; }
+      throw err;
     }
-
-    if (
-      verification.checkoutRequestId !== checkoutRequestId ||
-      verification.merchantRequestId !== transaction.merchant_request_id
-    ) {
-      res.status(403).json({
-        error: 'Independent Safaricom verification did not match the transaction.',
-      });
-      return;
-    }
-
-    const resultCode = verification.resultCode;
-
-    // Only known terminal failure results are marked failed.
-    // Unknown or pending results remain pending for reconciliation.
-    if (resultCode !== '0') {
-      const terminalFailureCodes = new Set([
-        '1',
-        '1032',
-        '1037',
-        '2001',
-      ]);
-
-      if (!terminalFailureCodes.has(resultCode)) {
-        res.status(202).json({
-          received: true,
-          verified: false,
-          status: 'pending',
-          resultCode,
-        });
-        return;
-      }
-
-      await query(
-        `UPDATE mpesa_transactions
-         SET status = 'failed',
-             result_code = $1,
-             result_desc = $2,
-             updated_at = NOW()
-         WHERE id = $3
-           AND status = 'pending_stk'`,
-        [Number(resultCode), verification.resultDescription, transaction.id]
-      );
-
-      res.json({
-        received: true,
-        success: false,
-        status: 'failed',
-        resultCode,
-      });
-      return;
-    }
-
-    const settlement = await withTransaction(async (client) => {
-      const lockedTransaction = await client.query(
-        `SELECT *
-         FROM mpesa_transactions
-         WHERE id = $1
-         FOR UPDATE`,
-        [transaction.id]
-      );
-
-      if (!lockedTransaction.rows.length) {
-        return { confirmed: false, duplicate: true, reason: 'transaction_missing' };
-      }
-
-      const tx = lockedTransaction.rows[0];
-
-      if (tx.status !== 'pending_stk') {
-        return { confirmed: false, duplicate: true, reason: 'already_processed' };
-      }
-
-      const lockedBooking = await client.query(
-        `SELECT *
-         FROM bookings
-         WHERE id = $1
-         FOR UPDATE`,
-        [tx.booking_id]
-      );
-
-      if (!lockedBooking.rows.length) {
-        throw new Error('PAYMENT_BOOKING_NOT_FOUND');
-      }
-
-      const booking = lockedBooking.rows[0];
-
-      // Safaricom independently verified this checkout as successful.
-      // Record receipt of funds even if the booking has since changed state.
-      await client.query(
-        `UPDATE mpesa_transactions
-         SET status = 'settled',
-             result_code = 0,
-             result_desc = $1,
-             updated_at = NOW()
-         WHERE id = $2`,
-        [verification.resultDescription, tx.id]
-      );
-
-      const amountMatches =
-        Number(tx.amount_kes) === Number(booking.total_charged_kes);
-
-      if (!amountMatches || booking.status !== 'awaiting_payment') {
-        await client.query(
-          `INSERT INTO audit_logs
-            (action, target_type, target_id, details)
-           VALUES ($1, $2, $3, $4)`,
-          [
-            'mpesa.payment.manual_reconciliation_required',
-            'booking',
-            booking.id,
-            !amountMatches
-              ? 'Verified payment amount does not match booking total.'
-              : 'Verified payment arrived after booking state changed.',
-          ]
-        );
-
-        return {
-          confirmed: false,
-          duplicate: false,
-          reason: !amountMatches ? 'amount_mismatch' : 'booking_state_changed',
-        };
-      }
-
-      // Do not label this deposit as escrow-held.
-      // No independently verified escrow custody integration exists yet.
-      await client.query(
-        `UPDATE bookings
-         SET status = 'confirmed',
-             deposit_status = CASE
-               WHEN security_deposit_kes > 0 THEN 'pending'
-               ELSE 'released'
-             END
-         WHERE id = $1`,
-        [booking.id]
-      );
-
-      await client.query(
-        `INSERT INTO audit_logs
-          (action, target_type, target_id, details)
-         VALUES ($1, $2, $3, $4)`,
-        [
-          'booking.confirmed',
-          'booking',
-          booking.id,
-          `Independently verified Safaricom payment ${checkoutRequestId}`,
-        ]
-      );
-
-      return {
-        confirmed: true,
-        duplicate: false,
-        reason: 'verified',
-      };
-    });
-
-    res.json({
-      received: true,
-      success: settlement.confirmed,
-      duplicate: settlement.duplicate,
-      reason: settlement.reason,
-      checkoutRequestId,
-    });
+    res.json(await getBookingById(req.params.id));
   })
 );
 
@@ -1498,27 +1589,8 @@ app.post(
   requireAdmin,
   requireCsrf,
   asyncHandler(async (_req, res) => {
-    const timeoutMinutes = Number(process.env.PAYMENT_TIMEOUT_MINUTES ?? 30);
-    const cutoff = new Date(Date.now() - timeoutMinutes * 60000)
-      .toISOString()
-      .slice(0, 19)
-      .replace('T', ' ');
-    const rows = await query<{ id: string }>(
-      `UPDATE bookings
-       SET status = 'cancelled', deposit_status = 'released'
-       WHERE status = 'awaiting_payment' AND created_at < $1
-       RETURNING id`,
-      [cutoff]
-    );
-    for (const row of rows) {
-      await createAuditLog({
-        action: 'booking.payment_timeout_cancelled',
-        targetType: 'booking',
-        targetId: row.id,
-        details: `Pending payment older than ${timeoutMinutes} minutes`,
-      });
-    }
-    res.json({ cancelled: rows.length });
+    const cancelled = await expireUnpaidBookings(Number(process.env.PAYMENT_TIMEOUT_MINUTES ?? 30));
+    res.json({ cancelled: cancelled.length });
   })
 );
 
@@ -1542,7 +1614,7 @@ app.post(
       res.status(500).json({ error: 'GPS webhook is not configured.' });
       return;
     }
-    if (!token || token !== secret) {
+    if (!safeEqual(token, secret)) {
       res.status(401).json({ error: 'Unauthorized GPS webhook.' });
       return;
     }
@@ -1620,8 +1692,26 @@ async function startServer(): Promise<void> {
     console.log(`Msafiri server running on http://0.0.0.0:${PORT} (pg=${usePostgres})`);
   });
 
+  // Free the dates of bookings that were never paid for, and close stuck payment attempts.
+  const sweepTimer = setInterval(() => {
+    void (async () => {
+      try {
+        await expireUnpaidBookings(Number(process.env.PAYMENT_TIMEOUT_MINUTES ?? 30));
+        const stuck = await query<{ booking_id: string }>(
+          `SELECT DISTINCT booking_id FROM mpesa_transactions
+           WHERE status = 'pending_stk' AND created_at < NOW() - interval '1 minute'`
+        );
+        for (const row of stuck) await reconcileBookingPayments(row.booking_id);
+      } catch (err) {
+        console.error('Background sweep failed:', err instanceof Error ? err.message : err);
+      }
+    })();
+  }, 60_000);
+  sweepTimer.unref();
+
   function shutdown() {
     console.log('Shutting down...');
+    clearInterval(sweepTimer);
     server.close(async () => {
       console.log('Server closed.');
       if (usePostgres) await closeDb();

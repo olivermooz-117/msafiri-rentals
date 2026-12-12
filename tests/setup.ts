@@ -9,6 +9,7 @@ import request from 'supertest';
 export { query };
 
 process.env.NODE_ENV = 'test';
+process.env.ALLOW_EARLY_HANDOVER = 'true';
 process.env.DATABASE_URL = process.env.DATABASE_URL ?? 'postgresql://msafiri:msafiri_dev_password@localhost:5432/msafiri_test';
 process.env.SESSION_SECRET = process.env.SESSION_SECRET ?? 'testtesttesttesttesttesttesttesttesttesttest';
 process.env.KYC_ENCRYPTION_KEY = process.env.KYC_ENCRYPTION_KEY ?? '8AgHGYYVTbO9fLKZiydQzwS8tMs6wtjh37FwaRH5LeQ=';

@@ -1,5 +1,13 @@
 import { z } from 'zod';
 
+/** A real calendar date in YYYY-MM-DD form (rejects 2026-02-31 and free text). */
+const isoDate = (label: string) =>
+  z.string().refine((d) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+    const t = new Date(`${d}T00:00:00Z`);
+    return !Number.isNaN(t.getTime()) && t.toISOString().slice(0, 10) === d;
+  }, `${label} must be a real date (YYYY-MM-DD).`);
+
 export const CitySchema = z.enum(['Nairobi', 'Mombasa', 'Kisumu']);
 export const HireModeSchema = z.enum(['Self-Drive', 'Chauffeur-Driven', 'Airport Transfer']);
 export const VehicleCategorySchema = z.enum([
@@ -31,11 +39,9 @@ export const kycSubmissionSchema = z.object({
   email: z.string().email('Invalid email address.').max(200).optional(),
   idOrPassportNumber: z.string().min(2, 'ID or passport number is required.').max(50),
   licenseNumber: z.string().min(2, 'License number is required.').max(50),
-  licenseIssueDate: z.string().refine(
-    (d) => !Number.isNaN(new Date(d).getTime()),
-    'Invalid license issue date.'
-  ),
-  age: z.coerce.number().min(18, 'You must be at least 18.').max(100),
+  licenseIssueDate: isoDate('License issue date'),
+  licenseExpiryDate: isoDate('License expiry date'),
+  dateOfBirth: isoDate('Date of birth'),
   kraPin: z.string().max(30).optional(),
   idpNumber: z.string().max(50).optional(),
 });
@@ -169,3 +175,13 @@ export type GpsTelemetryInput = z.infer<typeof gpsTelemetrySchema>;
 export function validateInput<T>(schema: z.ZodTypeAny, body: unknown): T {
   return schema.parse(body) as T;
 }
+
+export const disputeResolveSchema = z.object({
+  deductionKes: z.coerce.number().int().nonnegative().max(10000000),
+  notes: z.string().max(1000).default(''),
+});
+
+export const payoutUpdateSchema = z.object({
+  status: z.enum(['paid', 'failed', 'cancelled']),
+  reference: z.string().max(100).optional(),
+});

@@ -65,7 +65,8 @@ async function verifiedRenter(app: any) {
       idOrPassportNumber: '32984120',
       licenseNumber: 'NTSA-DL-994182',
       licenseIssueDate: '2019-06-14',
-      age: 30,
+      licenseExpiryDate: '2035-06-14',
+      dateOfBirth: '1994-03-02',
     });
   const { agent: adminAgent, cookie: adminCookie, csrfToken: adminCsrf } = await createAdminAgent(app);
   await adminAgent

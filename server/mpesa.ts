@@ -1,4 +1,6 @@
-import { fetch as undiciFetch } from 'undici';
+// Uses Node's built-in fetch (Node 20+). No extra dependency needed.
+type FetchFn = typeof globalThis.fetch;
+const nativeFetch: FetchFn = (input, init) => globalThis.fetch(input, init);
 
 const DARAJA_ENV = (process.env.DARAJA_ENV ?? 'sandbox') as 'sandbox' | 'production';
 
@@ -17,7 +19,7 @@ const CREDENTIALS_CONFIGURED = Boolean(
   CONSUMER_KEY && CONSUMER_SECRET && SHORTCODE && PASSKEY && CALLBACK_URL
 );
 
-let activeFetch: typeof undiciFetch = undiciFetch;
+let activeFetch: FetchFn = nativeFetch;
 let testTransportActive = false;
 
 let tokenCache: {
@@ -30,13 +32,13 @@ let tokenCache: {
  * This cannot be activated outside NODE_ENV=test.
  */
 export function setDarajaTransportForTests(
-  transport?: typeof undiciFetch
+  transport?: FetchFn
 ): void {
   if (process.env.NODE_ENV !== 'test') {
     throw new Error('Test transport is only available in test environments.');
   }
 
-  activeFetch = transport ?? undiciFetch;
+  activeFetch = transport ?? nativeFetch;
   testTransportActive = Boolean(transport);
   tokenCache = null;
 }

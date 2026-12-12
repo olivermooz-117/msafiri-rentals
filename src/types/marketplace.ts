@@ -80,6 +80,8 @@ export interface KycSubmission {
   idOrPassportNumber: string;
   licenseNumber: string;
   licenseIssueDate: string;
+  licenseExpiryDate?: string;
+  dateOfBirth?: string;
   yearsExperience: number;
   age: number;
   kraPin?: string;
@@ -159,6 +161,7 @@ export interface Booking {
   platformCommissionKes: number;
   totalChargedKes: number;
   depositStatus: 'pending' | 'held_in_escrow' | 'released' | 'claimed';
+  depositDeductionKes?: number;
   status:
     | 'awaiting_payment'
     | 'confirmed'
@@ -213,5 +216,17 @@ export interface AuditLog {
   targetType: string;
   targetId: string;
   details?: string;
+  createdAt: string;
+}
+
+export interface Payout {
+  id: string;
+  bookingId: string;
+  kind: 'host_payout' | 'deposit_refund' | 'payment_refund';
+  payeePhone: string;
+  amountKes: number;
+  status: 'queued' | 'paid' | 'failed' | 'cancelled';
+  reference?: string;
+  note?: string;
   createdAt: string;
 }

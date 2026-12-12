@@ -34,7 +34,8 @@ async function verifiedRenterWithBooking(app: any, confirm = false) {
       idOrPassportNumber: '32984120',
       licenseNumber: 'NTSA-DL-994182',
       licenseIssueDate: '2019-06-14',
-      age: 30,
+      licenseExpiryDate: '2035-06-14',
+      dateOfBirth: '1994-03-02',
     });
   const latest = await query(`SELECT id FROM kyc_submissions ORDER BY submitted_at DESC LIMIT 1`);
   const kycId = latest[0]!.id;
@@ -341,7 +342,8 @@ describe('Inspection lifecycle', () => {
         idOrPassportNumber: '32984121',
         licenseNumber: 'NTSA-DL-994183',
         licenseIssueDate: '2019-06-14',
-        age: 30,
+        licenseExpiryDate: '2035-06-14',
+        dateOfBirth: '1994-03-02',
       });
     const kyc = await queryOne<{ id: string }>(
       `SELECT id FROM kyc_submissions ORDER BY submitted_at DESC LIMIT 1`
@@ -388,5 +390,101 @@ describe('Inspection lifecycle', () => {
       .set('X-CSRF-Token', hostCsrf)
       .send(preTripPayload);
     expect(res2.status).toBe(200);
+  });
+});
+
+describe('Trip completion, payouts and disputes', () => {
+  async function adminCall(method: 'get' | 'post' | 'patch', url: string, body?: object) {
+    const a = await createAdminAgent(app);
+    let req = (a.agent as any)[method](url).set('Cookie', a.cookie).set('X-CSRF-Token', a.csrfToken);
+    if (body) req = req.send(body);
+    return req;
+  }
+  const send = (t: { agent: any; cookie: string; csrfToken: string }, id: string, payload: object) =>
+    t.agent.post(`/api/bookings/${id}/inspections`).set('Cookie', t.cookie).set('X-CSRF-Token', t.csrfToken).send(payload);
+
+  it('clean return queues one host payout and one deposit refund, and paying the refund releases the deposit', async () => {
+    const t = await verifiedRenterWithBooking(app, true);
+    expect((await send(t, t.bookingId, preTripPayload)).status).toBe(200);
+    expect((await send(t, t.bookingId, postTripCleanPayload)).status).toBe(200);
+    const rows = await query<{ kind: string; status: string; amount_kes: number; id: string }>(
+      `SELECT id, kind, status, amount_kes FROM payouts WHERE booking_id = $1 ORDER BY kind`, [t.bookingId]);
+    expect(rows.map((r) => r.kind)).toEqual(['deposit_refund', 'host_payout']);
+    expect(rows.every((r) => r.status === 'queued')).toBe(true);
+
+    const refund = rows.find((r) => r.kind === 'deposit_refund')!;
+    const res = await adminCall('patch', `/api/admin/payouts/${refund.id}`, { status: 'paid', reference: 'QWE123' });
+    expect(res.status).toBe(200);
+    const b = await queryOne<{ deposit_status: string }>(`SELECT deposit_status FROM bookings WHERE id = $1`, [t.bookingId]);
+    expect(b!.deposit_status).toBe('released');
+    // Marking the same payout paid again must not work.
+    const again = await adminCall('patch', `/api/admin/payouts/${refund.id}`, { status: 'paid' });
+    expect(again.status).toBe(404);
+  });
+
+  it('post-trip odometer lower than pre-trip is rejected', async () => {
+    const t = await verifiedRenterWithBooking(app, true);
+    await send(t, t.bookingId, preTripPayload);
+    const res = await send(t, t.bookingId, { ...postTripCleanPayload, odometerKm: 9000 });
+    expect(res.status).toBe(400);
+  });
+
+  it('admin resolves a dispute with a deduction: host gets it, renter refund is reduced', async () => {
+    const t = await verifiedRenterWithBooking(app, true);
+    await send(t, t.bookingId, preTripPayload);
+    await send(t, t.bookingId, postTripDamagePayload);
+    const deposit = (await queryOne<{ security_deposit_kes: number }>(`SELECT security_deposit_kes FROM bookings WHERE id = $1`, [t.bookingId]))!.security_deposit_kes;
+    const tooMuch = await adminCall('post', `/api/admin/bookings/${t.bookingId}/resolve-dispute`, { deductionKes: deposit + 1 });
+    expect(tooMuch.status).toBeGreaterThanOrEqual(400);
+    const ok = await adminCall('post', `/api/admin/bookings/${t.bookingId}/resolve-dispute`, { deductionKes: 3000, notes: 'bumper' });
+    expect(ok.status).toBe(200);
+    const refund = await queryOne<{ amount_kes: number }>(`SELECT amount_kes FROM payouts WHERE booking_id = $1 AND kind = 'deposit_refund'`, [t.bookingId]);
+    expect(refund!.amount_kes).toBe(deposit - 3000);
+    const second = await adminCall('post', `/api/admin/bookings/${t.bookingId}/resolve-dispute`, { deductionKes: 0 });
+    expect(second.status).toBeGreaterThanOrEqual(400);
+    const count = await query(`SELECT 1 FROM payouts WHERE booking_id = $1`, [t.bookingId]);
+    expect(count.length).toBe(2);
+  });
+
+  it('renters cannot see or change admin payouts', async () => {
+    const r = await createRenterAgent(app);
+    expect((await r.agent.get('/api/admin/payouts').set('Cookie', r.cookie)).status).toBeGreaterThanOrEqual(401);
+    expect((await r.agent.patch('/api/admin/payouts/00000000-0000-0000-0000-000000000000').set('Cookie', r.cookie).set('X-CSRF-Token', r.csrfToken).send({ status: 'paid' })).status).toBeGreaterThanOrEqual(401);
+    expect((await r.agent.get('/api/payouts/me').set('Cookie', r.cookie)).status).toBe(200);
+  });
+
+  it('payment-status is only visible to the booking owner', async () => {
+    const t = await verifiedRenterWithBooking(app, false);
+    const ok = await t.agent.get(`/api/bookings/${t.bookingId}/payment-status`).set('Cookie', t.cookie);
+    expect(ok.status).toBe(200);
+    expect(ok.body.status).toBe('awaiting_payment');
+    const other = await createHostAgent(app);
+    const no = await other.agent.get(`/api/bookings/${t.bookingId}/payment-status`).set('Cookie', other.cookie);
+    expect(no.status).toBe(404);
+  });
+
+  it('licence that expires before the trip ends and under-18 DOB are rejected at KYC', async () => {
+    const r = await createRenterAgent(app);
+    const base = {
+      userType: 'Kenyan Resident', fullName: 'Test Person', phone: '254712345678', email: 't@example.co.ke',
+      idOrPassportNumber: '32984120', licenseNumber: 'NTSA-DL-1', licenseIssueDate: '2019-06-14',
+      licenseExpiryDate: '2035-06-14', dateOfBirth: '1994-03-02',
+    };
+    const post = (b: object) => r.agent.post('/api/kyc').set('Cookie', r.cookie).set('X-CSRF-Token', r.csrfToken).send(b);
+    expect((await post({ ...base, licenseExpiryDate: '2020-01-01' })).status).toBe(422);
+    expect((await post({ ...base, dateOfBirth: '2015-01-01' })).status).toBe(422);
+  });
+
+  it('duplicate plate numbers return 409, not a database error', async () => {
+    const h = await createHostAgent(app);
+    const veh = { make: 'Toyota', model: 'Vitz', year: 2020, plateNumber: 'KZZ 111A', city: 'Nairobi', hub: 'Westlands Sarit Hub', category: 'Economy', dailyRateKes: 4000, securityDepositKes: 10000, insuranceType: 'Comprehensive' };
+    const post = () => h.agent.post('/api/vehicles').set('Cookie', h.cookie).set('X-CSRF-Token', h.csrfToken).send(veh);
+    expect((await post()).status).toBe(201);
+    expect((await post()).status).toBe(409);
+  });
+
+  it('server code does not depend on undici (not in production dependencies)', async () => {
+    const { readFileSync } = await import('node:fs');
+    expect(readFileSync('server/mpesa.ts', 'utf8')).not.toMatch(/from ['"]undici['"]/);
   });
 });
