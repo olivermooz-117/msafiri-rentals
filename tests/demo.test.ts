@@ -279,6 +279,45 @@ describe('Demo mode (DEMO_MODE on, dedicated demo database)', () => {
     expect(res2.status).toBe(409);
   });
 
+  it('Simultaneous success and failure completions cannot both win', async () => {
+    const { Pool } = await import('pg');
+    const pool = new Pool({ connectionString: DEMO_DB_URL });
+    try {
+      const bookings = await renterAgent.get('/api/bookings').set('Cookie', renterCookie);
+      const b1 = bookings.body.find((b: any) => b.agreementCode === 'MSF-DEMO-0001');
+      // Put the booking back to "waiting for the STK result".
+      await pool.query(`UPDATE bookings SET status = 'awaiting_payment' WHERE id = $1`, [b1.id]);
+      await pool.query(
+        `UPDATE mpesa_transactions SET status = 'pending_stk', mpesa_receipt_number = NULL
+         WHERE booking_id = $1 AND tx_type = 'Booking Payment'`,
+        [b1.id]
+      );
+      const csrf = await getCsrfToken(renterAgent, renterCookie);
+      const attempts = await Promise.all(
+        ['success', 'failure', 'success', 'failure'].map((outcome) =>
+          postWith(renterAgent, renterCookie, '/api/mpesa/demo/complete-payment', { bookingId: b1.id, outcome }, csrf)
+        )
+      );
+      const statuses = attempts.map((r: any) => r.status).sort();
+      expect(statuses.filter((x: number) => x === 200).length).toBe(1);
+      expect(statuses.filter((x: number) => x === 409).length).toBe(3);
+      const winner = attempts.find((r: any) => r.status === 200);
+      const { rows: [b] } = await pool.query(`SELECT status FROM bookings WHERE id = $1`, [b1.id]);
+      const { rows: [t] } = await pool.query(
+        `SELECT status FROM mpesa_transactions WHERE booking_id = $1 AND tx_type = 'Booking Payment'`, [b1.id]);
+      // Booking and payment must agree with whichever request won.
+      if (winner.body.outcome === 'success') {
+        expect(b.status).toBe('confirmed');
+        expect(t.status).toBe('settled');
+      } else {
+        expect(b.status).toBe('awaiting_payment');
+        expect(t.status).toBe('failed');
+      }
+    } finally {
+      await pool.end();
+    }
+  });
+
   it('Demo telemetry submission is recorded (admin only)', async () => {
     const vehicles = await adminAgent.get('/api/admin/bookings').set('Cookie', adminCookie);
     // Pick any known demo vehicle id from a booking.

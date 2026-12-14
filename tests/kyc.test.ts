@@ -145,6 +145,32 @@ describe('KYC', () => {
     expect(res.body.error).toContain('Verified KYC');
   });
 
+  it('a verified KYC from before the date checks is flagged needsUpdate and cannot book self-drive', async () => {
+    const { agent, cookie, csrfToken, userId } = await createRenterAgent(app);
+    await agent.post('/api/kyc').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send(KYC_BODY);
+    // Simulate a record created before migration 005: verified, but no dates on file.
+    await query(
+      `UPDATE kyc_submissions SET status = 'verified', date_of_birth = NULL, license_expiry_date = NULL WHERE user_id = $1`,
+      [userId]
+    );
+    const me = await agent.get('/api/kyc/me').set('Cookie', cookie);
+    expect(me.body[0].needsUpdate).toBe(true);
+    expect(me.body[0].dateOfBirth).toBeUndefined(); // the date itself is never sent to the browser
+    const kycId = me.body[0].id;
+    const res = await agent.post('/api/bookings').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send({
+      vehicleId, renterName: 'Alice Wanjiku', renterPhone: '254712345678', kycId,
+      pickupHub: 'Westlands Sarit Hub', dropoffCity: 'Nairobi', dropoffHub: 'Westlands Sarit Hub',
+      hireMode: 'Self-Drive', startDate: '2026-12-21', endDate: '2026-12-24',
+    });
+    expect(res.status).toBe(422);
+    expect(res.body.error).toContain('submit it again');
+
+    // Resubmitting with the new fields produces a record that does not need an update.
+    await agent.post('/api/kyc').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send(KYC_BODY);
+    const again = await agent.get('/api/kyc/me').set('Cookie', cookie);
+    expect(again.body.some((k: any) => k.needsUpdate === false)).toBe(true);
+  });
+
   it('Kyc me returns only own submissions', async () => {
     const { agent, cookie, csrfToken } = await createRenterAgent(app);
     await agent.post('/api/kyc').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send(KYC_BODY);

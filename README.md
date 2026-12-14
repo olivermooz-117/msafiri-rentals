@@ -12,7 +12,7 @@ Production-ready full-stack car rental platform for the Kenyan market. Supports 
 - **Authorization:** Role-based middleware (`super_admin`, `host`, `renter`)
 - **Encryption:** AES-256-GCM authenticated encryption for KYC fields at rest
 - **M-Pesa:** Safaricom Daraja OAuth + STK Push with callback verification
-- **Testing:** Vitest + Supertest (78 tests)
+- **Testing:** Vitest + Supertest (see `npm test`; the demo tests need `DEMO_DATABASE_URL`)
 - **Deployment:** Render (backend), Vercel (frontend)
 
 ### Directory Structure
@@ -29,7 +29,11 @@ msafiri-rentals/
 │   ├── store.ts           # PostgreSQL data access layer (replaces JSON store)
 │   └── validation.ts      # Zod input validation schemas
 ├── server/migrations/
-│   └── 001_initial.sql    # PostgreSQL schema (users, vehicles, bookings, KYC, payments, etc.)
+│   ├── 001_initial.sql    # PostgreSQL schema (users, vehicles, bookings, KYC, payments, etc.)
+│   ├── 002_booking_delivery_fee.sql
+│   ├── 003_validate_dropoff_city.sql
+│   ├── 004_structured_inspection_damage.sql
+│   └── 005_payouts_and_kyc_dates.sql  # payouts queue, KYC date of birth + licence expiry
 ├── src/
 │   ├── App.tsx            # React frontend with auth state & protected routes
 │   ├── components/        # React components (BookingModal, KycModal, AdminView, etc.)
@@ -124,13 +128,16 @@ The site can be run in a controlled **demonstration mode** (`DEMO_MODE=true`) so
 
 ### Running the demonstration
 ```bash
-# 1. Create a dedicated demo database (never point this at production)
+# 1. Create two DIFFERENT databases: a normal one and a dedicated demo one
+#    (never point the demo one at production; the server refuses to start if both are the same)
+createdb msafiri_dev
 createdb msafiri_demo
 
 # 2. Configure environment
 cp .env.example .env
 # Set these in .env:
 # DEMO_MODE=true
+# DATABASE_URL=postgresql://msafiri:msafiri_dev_password@localhost:5432/msafiri_dev
 # DEMO_DATABASE_URL=postgresql://msafiri:msafiri_dev_password@localhost:5432/msafiri_demo
 
 # 3. Run migrations against the demo database
@@ -160,11 +167,11 @@ All accounts below exist only in the demo database and use the password `DemoPas
 - M-Pesa payments: the STK push is accepted without calling Safaricom; a separate "complete payment" action simulates success or failure. No money moves and no receipt represents a real transaction.
 - KYC verification: admin approval/rejection produces a simulated status, not a real-world identity verification.
 - GPS telemetry: the admin "Send Demo Tracker Ping" records a simulated event; no real tracking hardware is involved.
-- Deposits: security deposits remain `pending`; no deposit is released, claimed, or paid out.
+- Deposits and payouts: when a trip is completed the app queues a host payout and a deposit refund (reduced by any deduction an admin sets when resolving a dispute). **No money is actually sent.** In the real product an administrator pays the amount by M-Pesa and then marks the payout paid; the deposit shows as released only after the refund is marked paid.
 
 ### What is NOT part of the demonstration
 - Real Safaricom Daraja / M-Pesa transactions (STK push, callbacks, B2C payouts) — kept separate behind the production Daraja integration.
-- Real escrow, automatic refunds, or host payouts.
+- Real escrow or automatic (B2C) refunds and host payouts. Payouts are only queued; an administrator sends the money by hand.
 - Real NTSA, immigration, or KRA identity verification.
 - Real GPS tracking hardware.
 - Inspection photo uploads / cloud storage (the checklist is a demonstration record with six photo-evidence checkboxes).
@@ -181,9 +188,9 @@ Outside demonstration mode (`DEMO_MODE` not `true`), all of the above return `40
 
 ## Database Migrations
 
-Schema is defined in `server/migrations/001_initial.sql`. Migrations run automatically on server startup via `runMigrations()`. A `schema_migrations` table tracks applied migrations.
+Schema is defined by the numbered files in `server/migrations/` (001 to 005). Migrations run automatically on server startup via `runMigrations()`. A `schema_migrations` table tracks applied migrations.
 
-Tables: `users`, `hubs`, `vehicles`, `vehicle_availability_blocks`, `bookings`, `kyc_submissions`, `mpesa_transactions`, `inspection_checklists`, `gps_telemetry_events`, `platform_settings`, `audit_logs`, `sessions`, `schema_migrations`.
+Tables: `users`, `hubs`, `vehicles`, `vehicle_availability_blocks`, `bookings`, `kyc_submissions`, `mpesa_transactions`, `inspection_checklists`, `gps_telemetry_events`, `payouts`, `platform_settings`, `audit_logs`, `sessions`, `schema_migrations`.
 
 ## Authentication Architecture
 
@@ -268,7 +275,7 @@ Tables: `users`, `hubs`, `vehicles`, `vehicle_availability_blocks`, `bookings`, 
 - Failed callbacks mark transaction `failed`; booking remains `awaiting_payment`
 - STK Query available for reconciliation
 - Payment timeout: pending bookings auto-cancelled after `PAYMENT_TIMEOUT_MINUTES` (default 30)
-- Security deposits tracked as internal accounting (`held_in_escrow`); no third-party escrow claimed
+- Security deposits are collected with the booking and tracked as internal accounting (`pending` / `claimed` / `released`); no third-party escrow is claimed. Refunds and host payouts are queued for an administrator to send
 
 **If Daraja credentials are unavailable:** STK push is recorded as pending with a `darajaConfigured: false` response. Configure `DARAJA_CONSUMER_KEY`, `DARAJA_CONSUMER_SECRET`, `DARAJA_SHORTCODE`, `DARAJA_PASSKEY`, and `DARAJA_CALLBACK_URL` to enable live STK push.
 
@@ -309,7 +316,8 @@ Test coverage: authentication (login, invalid creds, logout, role-based access),
 ## Known Limitations
 
 1. **Single-instance sessions:** `connect-pg-simple` stores sessions in PostgreSQL, safe for multiple instances behind a load balancer with sticky sessions or shared session table.
-2. **No third-party escrow:** Security deposits are tracked as internal accounting (`held_in_escrow` / `released` / `claimed`), not actual custodial escrow.
+2. **No escrow and no automatic payouts:** Security deposits are tracked as internal accounting (`pending` / `claimed` / `released`), not custodial escrow. Host payouts and refunds are queued in the `payouts` table; an administrator must send the money and mark it paid.
+6. **Existing KYC records need resubmitting:** records created before migration 005 have no date of birth or licence expiry. Such renters see a message in the booking window and must submit KYC again; an admin then re-verifies it.
 3. **M-Pesa sandbox only:** Live Daraja requires credentials and a public HTTPS callback URL.
 4. **No live GPS tracker:** GPS webhook accepts simulated/test data from authenticated sources only.
 5. **File uploads not implemented:** Inspection photos are stored as boolean flags, not actual file uploads.
@@ -328,6 +336,6 @@ Test coverage: authentication (login, invalid creds, logout, role-based access),
 - [ ] `vercel.json` points to actual Render backend (not placeholder)
 - [ ] `npm run build` passes
 - [ ] `npm run lint` passes
-- [ ] `npm test` passes (78 tests)
+- [ ] `npm test` passes (set `DEMO_DATABASE_URL` to a separate empty database)
 - [ ] No secrets in `.env`, `.env*` not committed (see `.gitignore`)
 - [ ] `.env.example` contains only placeholder values

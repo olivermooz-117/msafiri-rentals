@@ -438,6 +438,10 @@ app.get(
         status: k.status,
         submittedAt: k.submittedAt,
         notes: k.notes,
+        // True when this record predates the date-of-birth / licence-expiry checks
+        // or its licence has expired. The renter must submit KYC again.
+        needsUpdate:
+          !k.dateOfBirth || !k.licenseExpiryDate || k.licenseExpiryDate < todayInNairobi(),
       }))
     );
   })
@@ -1132,53 +1136,51 @@ app.post(
       return;
     }
 
-    const booking = await getBookingById(bookingId);
-    if (!booking) {
-      res.status(404).json({ error: 'Booking not found.' });
-      return;
-    }
-    if (booking.renterId !== req.session.userId) {
-      res.status(403).json({ error: 'Not your booking.' });
-      return;
-    }
-    if (booking.status !== 'awaiting_payment') {
-      res.status(409).json({ error: 'This booking is not awaiting payment.' });
-      return;
-    }
-
-    const tx = await queryOne<{ id: string; status: string }>(
-      `SELECT id, status FROM mpesa_transactions
-       WHERE booking_id = $1 AND tx_type = 'Booking Payment'
-       ORDER BY created_at DESC LIMIT 1`,
-      [bookingId]
-    );
-    if (!tx) {
-      res.status(404).json({ error: 'No pending payment attempt found for this booking.' });
-      return;
-    }
-    if (tx.status !== 'pending_stk') {
-      res.status(409).json({ error: `Payment already ${tx.status}. Duplicate completion is not allowed.` });
-      return;
-    }
-
     const receiptNumber = outcome === 'success' ? `DEMO-${randomBytes(6).toString('hex').toUpperCase()}` : null;
 
+    // Every check and both writes happen inside one transaction with the
+    // booking and payment rows locked, so two simultaneous requests cannot both
+    // pass the checks or leave the booking and payment disagreeing.
     await withTransaction(async (client) => {
-      await client.query(
+      const b = await client.query(
+        `SELECT id, renter_id, status FROM bookings WHERE id = $1 FOR UPDATE`,
+        [bookingId]
+      );
+      if (b.rows.length === 0) throw new AppError('Booking not found.', 404);
+      if (b.rows[0].renter_id !== req.session.userId) throw new AppError('Not your booking.', 403);
+      if (b.rows[0].status !== 'awaiting_payment') {
+        throw new AppError('This booking is not awaiting payment.', 409);
+      }
+      const t = await client.query(
+        `SELECT id, status FROM mpesa_transactions
+         WHERE booking_id = $1 AND tx_type = 'Booking Payment'
+         ORDER BY created_at DESC LIMIT 1
+         FOR UPDATE`,
+        [bookingId]
+      );
+      if (t.rows.length === 0) {
+        throw new AppError('No pending payment attempt found for this booking.', 404);
+      }
+      if (t.rows[0].status !== 'pending_stk') {
+        throw new AppError(`Payment already ${t.rows[0].status}. Duplicate completion is not allowed.`, 409);
+      }
+      const upd = await client.query(
         `UPDATE mpesa_transactions
           SET status = $1, mpesa_receipt_number = $2,
               result_desc = $3, updated_at = NOW()
-          WHERE id = $4`,
+          WHERE id = $4 AND status = 'pending_stk'`,
         [
           outcome === 'success' ? 'settled' : 'failed',
           receiptNumber,
           outcome === 'success' ? 'Demo: simulated payment settled.' : 'Demo: simulated payment failed.',
-          tx.id,
+          t.rows[0].id,
         ]
       );
+      if (upd.rowCount !== 1) throw new AppError('Payment was already completed.', 409);
       if (outcome === 'success') {
         await client.query(
-          `UPDATE bookings SET status = 'confirmed', deposit_status = 'pending' WHERE id = $1`,
+          `UPDATE bookings SET status = 'confirmed', deposit_status = 'pending'
+           WHERE id = $1 AND status = 'awaiting_payment'`,
           [bookingId]
         );
       }
@@ -1186,7 +1188,7 @@ app.post(
 
     const updated = await getBookingById(bookingId);
     res.json({
-      booking: updated ?? booking,
+      booking: updated,
       outcome,
       receiptNumber,
       message: outcome === 'success'
