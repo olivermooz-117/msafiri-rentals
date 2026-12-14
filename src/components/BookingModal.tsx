@@ -67,7 +67,9 @@ export function BookingModal({
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
 
-  const verifiedKycs = kycSubmissions.filter((k) => k.status === 'verified');
+  const allVerified = kycSubmissions.filter((k) => k.status === 'verified');
+  const verifiedKycs = allVerified.filter((k) => !k.needsUpdate);
+  const staleKycCount = allVerified.length - verifiedKycs.length;
   const [selectedKycId, setSelectedKycId] = useState<string>(
     verifiedKycs[0]?.id ?? ''
   );
@@ -351,7 +353,9 @@ export function BookingModal({
                   <div className="space-y-2">
                     {verifiedKycs.length === 0 ? (
                       <p className="text-sm text-[#6B7280]">
-                        No verified KYC on file. Submit KYC first.
+                        {staleKycCount > 0
+                          ? 'Your verified KYC is out of date: it needs your date of birth and licence expiry date (or your licence has expired). Open My KYC and submit it again; an admin will re-verify it.'
+                          : 'No verified KYC on file. Submit KYC first.'}
                       </p>
                     ) : (
                       verifiedKycs.map((k) => (

@@ -71,6 +71,8 @@ export interface Vehicle {
 export type KycUserType = 'Kenyan Resident' | 'International Tourist';
 
 export interface KycSubmission {
+  /** Set by the server for the renter's own records: resubmit KYC (missing dates or expired licence). */
+  needsUpdate?: boolean;
   id: string;
   userId?: string;
   userType: KycUserType;

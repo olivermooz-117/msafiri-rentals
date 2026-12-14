@@ -48,6 +48,24 @@ function regenerateSession(session: AuthenticatedRequest['session']): Promise<vo
   });
 }
 
+function saveSession(session: AuthenticatedRequest['session']): Promise<void> {
+  return new Promise((resolve, reject) => {
+    session.save((err?: Error | null) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+function destroySession(session: AuthenticatedRequest['session']): Promise<void> {
+  return new Promise((resolve, reject) => {
+    session.destroy((err?: Error | null) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
 router.post(
   '/register',
   validationMiddleware(registerSchema),
@@ -69,7 +87,8 @@ router.post(
     req.session.role = user.role;
     req.session.user = { id: user.id, role: user.role, fullName: user.fullName };
     req.session.csrfSecret = randomBytes(32).toString('base64');
-    await new Promise<void>((resolve) => req.session.save(() => resolve()));
+    // If the session store write fails we must not report a successful sign-in.
+    await saveSession(req.session);
     res.status(201).json({
       user: userWithoutPassword(user),
       csrfToken: Buffer.from(req.session.csrfSecret!, 'base64').toString('hex'),
@@ -100,7 +119,8 @@ router.post(
     req.session.role = user.role;
     req.session.user = { id: user.id, role: user.role, fullName: user.fullName };
     req.session.csrfSecret = randomBytes(32).toString('base64');
-    await new Promise<void>((resolve) => req.session.save(() => resolve()));
+    // If the session store write fails we must not report a successful sign-in.
+    await saveSession(req.session);
     res.json({
       user: userWithoutPassword(user),
       csrfToken: Buffer.from(req.session.csrfSecret!, 'base64').toString('hex'),
@@ -108,11 +128,10 @@ router.post(
   })
 );
 
-router.post('/logout', requireAuth, requireCsrf, asyncHandler((req, res) => {
-  req.session.destroy(() => {
-    res.clearCookie('msafiri.sid');
-    res.json({ ok: true });
-  });
+router.post('/logout', requireAuth, requireCsrf, asyncHandler(async (req, res) => {
+  await destroySession(req.session);
+  res.clearCookie('msafiri.sid');
+  res.json({ ok: true });
 }));
 
 router.get('/me', requireAuth, asyncHandler(async (req, res) => {

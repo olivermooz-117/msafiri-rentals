@@ -119,3 +119,19 @@ describe('Authorization and privacy', () => {
     expect(Array.isArray(response.body)).toBe(true);
   });
 });
+
+describe('Session persistence failures', () => {
+  it('login does not report success when the session cannot be saved', async () => {
+    await createRenterAgent(app); // registers the user while sessions still work
+    await query(`ALTER TABLE sessions RENAME TO sessions_unavailable`);
+    try {
+      const res = await request(app)
+        .post('/api/auth/login')
+        .send({ phone: '254712345678', password: 'password123' });
+      expect(res.status).toBeGreaterThanOrEqual(500);
+      expect(res.body.csrfToken).toBeUndefined();
+    } finally {
+      await query(`ALTER TABLE sessions_unavailable RENAME TO sessions`);
+    }
+  });
+});
