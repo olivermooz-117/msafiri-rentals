@@ -1,6 +1,19 @@
 # Msafiri Rentals
 
-Production-ready full-stack car rental platform for the Kenyan market. Supports vehicle discovery and search across Nairobi, Mombasa, and Kisumu; self-drive, chauffeur-driven, and airport transfer bookings; KYC submissions; host fleet management; administrative operations; booking inspections and digital hire agreements; M-Pesa payment workflows via Safaricom Daraja; and GPS telemetry.
+Full-stack car rental marketplace for the Kenyan market, in an advanced prototype stage. Supports vehicle discovery and search across Nairobi, Mombasa, and Kisumu; self-drive, chauffeur-driven, and airport transfer bookings; KYC submissions; host fleet management; administrative operations; booking inspections and digital hire agreements; M-Pesa payment workflows via Safaricom Daraja; and GPS telemetry. It runs end to end as a demo, but it is **not yet ready to handle real customer money**; see Project status below.
+
+## Project status
+
+**Prototype.** The booking, payment-verification, inspection and admin flows work end to end and are covered by automated tests. It is suitable for demos, pilots with trusted users and further development, not for unattended real-money use.
+
+Not built yet:
+- **Real payouts:** host payouts and deposit refunds are only *queued*. An administrator sends the money by M-Pesa and marks the payout paid. There is no automatic B2C payout.
+- **Escrow or fund custody:** the app does not hold funds in escrow. Deposits are internal accounting only.
+- **Card payments.**
+- **Inspection photos and signatures:** inspections are tick-boxes and typed names; there is no photo upload or two-party signature.
+- **KYC documents and verification:** no ID or licence upload, and no NTSA, immigration or KRA lookup.
+- **Notifications:** no SMS, email or WhatsApp, and no password reset.
+- **Availability** is by whole day only (no hour-level booking).
 
 ## Architecture
 
