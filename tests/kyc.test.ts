@@ -138,8 +138,8 @@ describe('KYC', () => {
         dropoffCity: 'Nairobi',
         dropoffHub: 'Westlands Sarit Hub',
         hireMode: 'Self-Drive',
-        startDate: '2026-12-21',
-        endDate: '2026-12-24',
+        startDate: daysFromToday(30),
+        endDate: daysFromToday(33),
       });
     expect(res.status).toBe(422);
     expect(res.body.error).toContain('Verified KYC');
@@ -160,7 +160,7 @@ describe('KYC', () => {
     const res = await agent.post('/api/bookings').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send({
       vehicleId, renterName: 'Alice Wanjiku', renterPhone: '254712345678', kycId,
       pickupHub: 'Westlands Sarit Hub', dropoffCity: 'Nairobi', dropoffHub: 'Westlands Sarit Hub',
-      hireMode: 'Self-Drive', startDate: '2026-12-21', endDate: '2026-12-24',
+      hireMode: 'Self-Drive', startDate: daysFromToday(30), endDate: daysFromToday(33),
     });
     expect(res.status).toBe(422);
     expect(res.body.error).toContain('submit it again');
@@ -182,3 +182,4 @@ describe('KYC', () => {
 });
 
 import request from 'supertest';
+import { daysFromToday } from './dates.ts';

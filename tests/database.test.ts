@@ -11,6 +11,7 @@ import {
   seedBasics,
   query,
 } from './setup.ts';
+import { daysFromToday } from './dates.ts';
 
 let server: ReturnType<typeof createServer>;
 let vehicleId: string;
@@ -77,8 +78,8 @@ async function verifiedRenterWithBooking(app: any) {
       dropoffCity: 'Nairobi',
       dropoffHub: 'Westlands Sarit Hub',
       hireMode: 'Self-Drive',
-      startDate: '2026-12-21',
-      endDate: '2026-12-24',
+      startDate: daysFromToday(30),
+      endDate: daysFromToday(33),
     });
   expect(booking.status).toBe(201);
   return { bookingId: booking.body.id };
@@ -117,8 +118,8 @@ describe('Database', () => {
       pickupHub: 'Westlands Sarit Hub', dropoffCity: 'Nairobi', dropoffHub: 'Westlands Sarit Hub',
       hireMode: 'Self-Drive' as const,
     };
-    await agent.post('/api/bookings').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send({ ...base, startDate: '2026-12-21', endDate: '2026-12-24' });
-    const res = await agent.post('/api/bookings').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send({ ...base, startDate: '2026-12-23', endDate: '2026-12-26' });
+    await agent.post('/api/bookings').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send({ ...base, startDate: daysFromToday(30), endDate: daysFromToday(33) });
+    const res = await agent.post('/api/bookings').set('Cookie', cookie).set('X-CSRF-Token', csrfToken).send({ ...base, startDate: daysFromToday(32), endDate: daysFromToday(35) });
     expect(res.status).toBe(409);
     const count = await queryOne<{ c: number }>(`SELECT count(*)::int AS c FROM bookings WHERE vehicle_id = $1`, [vehicleId]);
     expect(count!.c).toBe(1);
@@ -152,7 +153,7 @@ describe('Database', () => {
         vehicleId: '00000000-0000-0000-0000-000000000000',
         renterName: 'Alice', renterPhone: '254712345678', kycId,
         pickupHub: 'Westlands Sarit Hub', dropoffCity: 'Nairobi', dropoffHub: 'Westlands Sarit Hub',
-        hireMode: 'Self-Drive', startDate: '2026-12-21', endDate: '2026-12-24',
+        hireMode: 'Self-Drive', startDate: daysFromToday(30), endDate: daysFromToday(33),
       });
     expect(res.status).toBe(404);
   });

@@ -11,6 +11,7 @@ import {
   seedBasics,
   query,
 } from './setup.ts';
+import { daysFromToday } from './dates.ts';
 
 let server: ReturnType<typeof createServer>;
 let vehicleId: string;
@@ -59,8 +60,8 @@ async function verifiedRenterWithBooking(app: any, confirm = false) {
       dropoffCity: 'Nairobi',
       dropoffHub: 'Westlands Sarit Hub',
       hireMode: 'Self-Drive',
-      startDate: '2026-12-21',
-      endDate: '2026-12-24',
+      startDate: daysFromToday(30),
+      endDate: daysFromToday(33),
     });
   expect(booking.status).toBe(201);
 
@@ -368,8 +369,8 @@ describe('Inspection lifecycle', () => {
         dropoffCity: 'Nairobi',
         dropoffHub: 'Westlands Sarit Hub',
         hireMode: 'Self-Drive',
-        startDate: '2026-12-21',
-        endDate: '2026-12-24',
+        startDate: daysFromToday(30),
+        endDate: daysFromToday(33),
       });
     expect(booking.status).toBe(201);
 

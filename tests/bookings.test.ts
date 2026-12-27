@@ -47,8 +47,8 @@ const baseBooking = {
   pickupHub: 'Westlands Sarit Hub',
   dropoffCity: 'Nairobi' as const,
   dropoffHub: 'Westlands Sarit Hub',
-  startDate: '2026-12-21',
-  endDate: '2026-12-24',
+  startDate: daysFromToday(30),
+  endDate: daysFromToday(33),
 };
 
 async function verifiedRenter(app: any) {
@@ -112,8 +112,8 @@ describe('Bookings', () => {
         renterPhone: '254712345678',
         kycId,
         hireMode: 'Chauffeur-Driven',
-        startDate: '2026-12-24',
-        endDate: '2026-12-21',
+        startDate: daysFromToday(33),
+        endDate: daysFromToday(30),
       });
     expect(res.status).toBe(400);
   });
@@ -144,8 +144,8 @@ describe('Bookings', () => {
         renterPhone: '254712345678',
         kycId,
         hireMode: 'Self-Drive',
-        startDate: '2026-12-23',
-        endDate: '2026-12-26',
+        startDate: daysFromToday(32),
+        endDate: daysFromToday(35),
       });
     expect(res.status).toBe(409);
   });
@@ -176,8 +176,8 @@ describe('Bookings', () => {
         renterPhone: '254712345678',
         kycId,
         hireMode: 'Self-Drive',
-        startDate: '2026-12-25',
-        endDate: '2026-12-28',
+        startDate: daysFromToday(34),
+        endDate: daysFromToday(37),
       });
     expect(res.status).toBe(201);
   });
@@ -188,7 +188,7 @@ describe('Bookings', () => {
       .patch(`/api/vehicles/${vehicleId}/availability`)
       .set('Cookie', adminCookie)
       .set('X-CSRF-Token', adminCsrf)
-      .send({ date: '2026-12-22', action: 'block' });
+      .send({ date: daysFromToday(31), action: 'block' });
     const { agent, cookie, csrfToken } = await verifiedRenter(app);
     const kycId = await latestKycId();
     const res = await agent
@@ -220,8 +220,8 @@ describe('Bookings', () => {
         renterPhone: '254712345678',
         kycId,
         hireMode: 'Chauffeur-Driven',
-        startDate: '2026-12-21',
-        endDate: '2026-12-29',
+        startDate: daysFromToday(30),
+        endDate: daysFromToday(38),
       });
     expect(res.status).toBe(201);
     expect(res.body.chauffeurFeeKes).toBeGreaterThan(0);
@@ -242,8 +242,8 @@ describe('Bookings', () => {
         renterName: 'Alice',
         renterPhone: '254712345678',
         hireMode: 'Chauffeur-Driven',
-        startDate: '2026-12-01',
-        endDate: '2026-12-03',
+        startDate: daysFromToday(-20),
+        endDate: daysFromToday(12),
       });
 
     expect(res.status).toBe(400);
@@ -263,8 +263,8 @@ describe('Bookings', () => {
         renterName: 'Alice',
         renterPhone: '254712345678',
         hireMode: 'Chauffeur-Driven',
-        startDate: '2026-12-21',
-        endDate: '2027-04-20',
+        startDate: daysFromToday(30),
+        endDate: daysFromToday(150),
       });
 
     expect(res.status).toBe(400);
@@ -280,8 +280,8 @@ describe('Bookings', () => {
       renterName: 'Alice',
       renterPhone: '254712345678',
       hireMode: 'Chauffeur-Driven',
-      startDate: '2026-12-21',
-      endDate: '2026-12-21',
+      startDate: daysFromToday(30),
+      endDate: daysFromToday(30),
     };
 
     const first = await agent
@@ -421,3 +421,4 @@ describe('Bookings', () => {
 });
 
 import request from 'supertest';
+import { daysFromToday } from './dates.ts';
